@@ -1,3 +1,4 @@
+import errno
 import json
 import os
 from pathlib import Path
@@ -22,6 +23,29 @@ class CoreTests(unittest.TestCase):
         self.path = home/'data'
         vault.initialize('local',self.path)
         vault.bind('local',self.path)
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux file locks')
+    def test_ofd_fallback_holds_across_binding_checks(self):
+        import fcntl
+        if (not hasattr(fcntl, 'F_OFD_SETLKW') or sys.maxsize <= 2**32
+                or os.uname().machine not in ('aarch64', 'x86_64')):
+            self.skipTest('unsupported struct flock ABI')
+        with patch.object(fcntl, 'flock', side_effect=OSError(errno.ENOSYS, 'unsupported')):
+            with (self.path/'space.json').open('r+b') as other:
+                with core.transaction() as c:
+                    core.bound()
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.lockf(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    c.add('memory', '互斥测试')
+                fcntl.lockf(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with core.transaction() as c:
+                self.assertEqual(len(c.context('互斥测试')['items']), 1)
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'Linux file locks')
+    def test_lock_permission_error_is_not_bypassed(self):
+        with patch('fcntl.flock', side_effect=PermissionError(errno.EACCES, 'denied')):
+            with self.assertRaises(PermissionError), core.transaction():
+                self.fail('entered transaction without a lock')
 
     def test_recall_and_topics(self):
         with core.transaction() as c:

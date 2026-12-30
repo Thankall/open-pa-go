@@ -1,11 +1,14 @@
 """Host-independent PA records. No network, shell, model calls or background loop."""
 from contextlib import contextmanager
 from datetime import datetime, timezone
+import errno
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import struct
+import sys
 import tempfile
 import unicodedata
 import uuid
@@ -53,7 +56,25 @@ def locked(root):
             msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
         else:
             import fcntl
-            fcntl.flock(handle, fcntl.LOCK_EX)
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX)
+            except OSError as exc:
+                # Some Android Linux environments lack flock. Use an OFD lock:
+                # unlike lockf it survives bound() opening and closing space.json.
+                if (exc.errno not in (errno.ENOSYS, errno.EOPNOTSUPP)
+                        or not sys.platform.startswith('linux')
+                        or not hasattr(fcntl, 'F_OFD_SETLKW')
+                        or os.uname().machine not in ('aarch64', 'x86_64')
+                        or struct.calcsize('P') != 8):
+                    raise
+                # Linux arm64/x86-64 struct flock: whole file, l_pid must be zero.
+                request = struct.pack('@hhqqi4x', fcntl.F_WRLCK, os.SEEK_SET, 0, 0, 0)
+                with (root / 'space.json').open('r+b') as writer:
+                    if not os.path.samestat(os.fstat(handle.fileno()), os.fstat(writer.fileno())):
+                        raise ValueError('资料库标识文件已变更')
+                    fcntl.fcntl(writer, fcntl.F_OFD_SETLKW, request)
+                    yield
+                return
         yield
 
 
