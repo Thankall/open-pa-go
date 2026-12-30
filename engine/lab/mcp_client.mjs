@@ -23,7 +23,7 @@ const resolved = host.validate(config,['pa-synthetic'])
 const probe = await host.probe(resolved,{timeoutMs:10000})
 assert.equal(probe.ok,true,JSON.stringify(probe))
 assert.equal(probe.serverInfo.name,'open-pa-go')
-assert.equal(probe.serverInfo.version,'0.9.0-dev')
+assert.equal(probe.serverInfo.version,'1.0.0-dev')
 assert.deepEqual(probe.toolNames.sort(),['pa_context','pa_review','pa_search'])
 assert.equal(probe.closeConfirmed,true)
 

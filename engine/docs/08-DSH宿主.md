@@ -21,7 +21,7 @@ python3 -I -B engine/tests/test_dsh.py
 ```js
 import { createBridge } from './engine/dsh/bridge.mjs'
 const bridge = createBridge({
-  root, python, configHome, space, topic: 'common', learn: false, chatHints: false,
+  root, python, configHome, space, topic: 'common', learn: false, intents: false, chatHints: false,
   attest: session => ownerPolicy.currentGrant(session),
   report: (status, counts) => metrics.record(status, counts),
 })
@@ -34,10 +34,11 @@ await bridge.drain(agent.session)
 
 - `agent/created` 先检查私有作用域和绑定，测试可恢复性，不复制历史；`agent/pre-step` 等 `next()`，仅对获准且仍在决策中的单条带 ID 真人纯文本消息召回，不替换原话。拒绝、附件、批量输入和非真人来源不会被当作记忆。工具续步遇到 `compaction/summary` 时可只重建当前已登记回合的上下文。PA 片段独立标为 `open-pa-go/recall`，上限 4096 UTF-8 字节，宁可舍弃额外检索片段。不是精确 token 计费。
 - 身份、工作状态和当前焦点优先保留，随后按剩余字节依次尝试提醒、置顶、焦点相关事务、近期偏好、备用任务和相关资料，同一记录不重复追加。过长时可能略去补充内容；`partial:true` 表示还精简了工作或焦点字段，需要时另查 `resume`。提醒次数的消耗不证明用户已看到。批量输入中即使夹有真人消息也不触发普通召回。
+- **关键词提醒默认关闭**。需要 `intents:true`，还须 `attest` 返回独立的 `intents` 对象，例如 `{topic:'demo',expires:1896134400,allow:[{id:'0000000000000001',revision:1}]}`。只允许本主题 1–32 个确切版本的规则，过期时间为 Unix 秒，示例不是授权。不自动合并公共规则，导入规则不自动启用。命中会增加规则版本，继续匹配前须按原委托独立核对最新版本，不把读取的库内容当批准。取回后许可变化则不将提醒附给模型，已扣次数不重放。通用 `hook before` 是另一种显式调用协议，不套用 DSH 的配置开关。
 - **对话跟进默认关闭**。嵌入方显式配置 `chatHints:true` 后，还须由 `attest` 为当前会话返回独立的 `chatHints` 对象（格式见[主动服务](11-主动服务.md)的 `chat_hints`）。只在真人回合第一个步骤尝试，取回后复核是否仍有相同许可。失败、超时、只读降级或压缩续步均不追加。撤销该选项不关闭普通记忆检索、意图匹配或外部定时器。这是控制是否主动提及，不是字段访问权限。
 - **学习默认关闭**。关闭时仍可登记回合、匹配提醒及核销结束标记，但不回读聊天或自动提取候选。要启用，宿主必须同时提供 `learn:true` 配置和本轮 `attest` 返回的 `learn:true` 独立许可，并配置能可靠执行 `session/flush` 的同一 DSH 持久化后端。`maxLearn` 是每个 Agent 实例最多尝试回读的真人消息数（默认 20，范围 0–1000），失败也扣减，重新创建实例会重置；不是跨进程日限额。预算耗尽不影响普通召回。不增加模型请求。
 - `session/event` 临时记录真人消息的标识、位置和必要的文本摘要指纹。只有 `turn/end` 的 completed 且原始消息已提交才可能学习。先请求 `ctx.sessions.flush(session)`，再以只读句柄读取该会话结束位置和原始输入位置各一条，核对非继承会话、回合、消息来源、ID 及原文摘要；不扫描历史、工具和回复。失败时报告 `unconfirmed`，保留未核对标记，不回退到内存原文。`report` 仅接收状态和数量。未注册完整 Hook 的宿主不要混用同一事件 ID。
-- 宿主各 `session/flush` 监听器并行，不代表按注册顺序完成。桥不在监听器内等待自身；受控退出先等 Agent 空闲，再显式 `await bridge.drain(agent.session)`，最后释放会话。持久化等待超时只放弃学习，不取消 DSH 的写入。进程退出可能留下待核对回合，不盲重放。每主题满 16 个待核对标记时，交互桥降级只读；手工 `resume` 核对后再 `reconcile`。
+- 宿主各 `session/flush` 监听器并行，不代表按注册顺序完成。桥不在监听器内等待自身；受控退出先等 Agent 空闲，再显式 `await bridge.drain(agent.session)`，最后释放会话。刷新、打开、回读、关闭共享一次观察超时；超时只放弃这次学习，不取消 DSH 的写入。进程退出可能留下待核对回合，不盲重放。每主题满 16 个待核对标记时，交互桥降级只读；手工 `resume` 核对后再 `reconcile`。压缩后工具续步附带当前主题，计算未核对数时排除本轮尚未结束的输入，不排除其他回合或已中断事件。
 - `pa bridge` 是内部标准输入接口。宿主负责鉴权；传入布尔值不是安全边界。只运行受信任的解释器及固定入口，不拼接 shell。`--stream` 每个私有会话使用一条独立父子进程管道，单行限 64 KiB；每次重新核对绑定、锁定并读取新快照，不跨请求持有资料锁。换主题、换库或遇到坏帧即终止。无共享端口或守护程序。默认空闲 30 秒关闭（`idleMs` 可设 1–120000），会话结束、插件卸载时关闭，下一次获准请求可以新开进程。
 - 初始化和回合后调用单次 `timeout` 默认 1500 ms；普通模型请求前的额外等待 `recallMs` 默认 150 ms，不含上游 `next()` 和初始化。不等待繁忙的上个回合。超时不注入迟到结果，继续普通聊天，不自动重放写入。事件循环阻塞、创建进程等可能使实测时长超过预算。冷启动可能导致本轮没有 PA 上下文。小库在写入中途超时仍要核对状态，不能由超时断言未写入。
 - 当记录文件达到 1 MiB，桥接的 `interactive` 请求自动退为只读，不在聊天关键路径重写整个库。可取身份、当前工作与相关资料，但不消耗意图次数、登记回合或学习该轮，状态回调为 `read-only`。显式 CLI、MCP 和普通 `hook` 不受此门槛影响。需要完整跟踪时由已获准的宿主选择非交互接口，不要并用多套 Hook。

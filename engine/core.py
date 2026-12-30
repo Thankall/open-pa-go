@@ -243,6 +243,7 @@ class Core:
         if expires:
             row['expires'] = timestamp(expires)
             require(row['expires'] > self.now, '已过期')
+            require(not due or row['due'] < row['expires'], '截止时间必须早于事项失效时间')
         if parent:
             goal = self.row(parent)
             require(kind == 'task' and goal['kind'] == 'goal' and goal['topic'] == topic
@@ -329,8 +330,8 @@ class Core:
             self.state.setdefault('declined',{})[recall.fingerprint(row['topic'],row['text'])] = self.now
         return self.mark(row, state='cancelled')
 
-    def search(self, query='', kind=None, topic='common', limit=10, state='active', expand=()):
-        return recall.search(self, query, kind, topic, limit, state, expand)
+    def search(self, query='', kind=None, topic='common', limit=10, state='active', expand=(), *, offset=0):
+        return recall.search(self, query, kind, topic, limit, state, expand,offset=offset)
 
     def context(self, query, topic='common', expand=(), *, legacy=True):
         hidden, hidden_lines = recall.shadowed(self,topic)
@@ -423,12 +424,14 @@ class Core:
         self.dirty = True
         return result
 
-    def before(self, query, topic='common', chat_hints=None):
+    def before(self, query, topic='common', chat_hints=None, intent_scope=None):
         query = text(query)
         result = self.context(query, topic, legacy=False)
         hits = []
         for r in self.rows.values():
             if r['kind'] != 'intent' or r['topic'] not in ('common',topic) or not self.active(r):
+                continue
+            if intent_scope is not None and (r['topic']!=topic or (r['id'],r['revision']) not in intent_scope):
                 continue
             if r['available'] > self.now or not proactive.intent_match(r['trigger'], query):
                 continue

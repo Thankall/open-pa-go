@@ -298,9 +298,10 @@ class Index:
         return matches
 
 
-def search(store, query, kind, topic, limit, state, expand=()):
+def search(store, query, kind, topic, limit, state, expand=(), *, offset=0):
     from core import text
-    require(1 <= limit <= 50, '返回数量应为 1–50')
+    require(type(limit) is int and 1 <= limit <= 50, '返回数量应为 1–50')
+    require(type(offset) is int and offset >= 0,'列表起点不能为负数')
     require(isinstance(expand, (list, tuple)) and len(expand) <= 4, '最多提供四个扩展词')
     queries = [norm(text(query))] + [norm(text(q, 64)) for q in expand] if query else []
     if queries and store.index is None and store.queried:
@@ -341,4 +342,6 @@ def search(store, query, kind, topic, limit, state, expand=()):
                     continue
                 score += importance(row, store.now) + (0.5 if row['topic'] == topic else 0)
             yield score, row['updated'], ident
-    return [store.rows[i] for _,_,i in nlargest(limit, scored())]
+    if offset >= len(candidates):
+        return []
+    return [store.rows[i] for _,_,i in nlargest(offset+limit,scored())[offset:]]

@@ -98,6 +98,7 @@ def update(store, ident, revision, *, depends=None, clear_dependencies=False, pr
         plan.pop('interval', None)
     elif check_at is not None:
         plan['check_at'] = timestamp(check_at)
+        require(plan['check_at'] < row.get('expires',math.inf),'回访时间必须早于事项失效时间')
     require(not plan.get('interval') or 'check_at' in plan, '请指定首次回访时间')
     if checked:
         require(check_at is None and interval is None and plan.get('check_at', math.inf) <= store.now,
@@ -105,7 +106,11 @@ def update(store, ident, revision, *, depends=None, clear_dependencies=False, pr
         previous = plan.pop('check_at')
         every = plan.get('interval', 0)
         if every:
-            plan['check_at'] = previous + ((store.now - previous) // every + 1) * every
+            future = previous + ((store.now - previous) // every + 1) * every
+            if future < row.get('expires',math.inf):
+                plan['check_at'] = future
+            else:
+                plan.pop('interval',None)
     new_due = row.get('due') if due is None else (timestamp(due) if due != '' else None)
     if due is not None and new_due is not None:
         require(new_due < row.get('expires',math.inf), '截止时间必须早于事项失效时间')
@@ -164,7 +169,8 @@ def brief(store, row):
             'commitment':plan.get('commitment', '')[:120]}
 
 
-def agenda(store, topic='common'):
+def agenda(store, topic='common', *, offset=0):
+    require(type(offset) is int and offset>=0,'列表起点不能为负数')
     items = [r for r in store.rows.values() if r['kind'] in ('goal','task')
              and r['topic'] in ('common', topic)]
     children = {}
@@ -188,9 +194,11 @@ def agenda(store, topic='common'):
             blocked.append(summary)
         else:
             ready.append(summary)
-    return {'ready':ready[:10], 'blocked':blocked[:10], 'goals':goals[:10],
-            'follow_up':[v for v in views.values() if v['check_due']][:10],
-            'commitments':[v for v in views.values() if v['commitment']][:10], 'scheduled':False}
+    groups = {'ready':ready,'blocked':blocked,'goals':goals,
+              'follow_up':[v for v in views.values() if v['check_due']],
+              'commitments':[v for v in views.values() if v['commitment']]}
+    return {**{k:items[offset:offset+10] for k,items in groups.items()},
+            'counts':{k:len(items) for k,items in groups.items()},'scheduled':False}
 
 
 def briefing(store, zone, topic='common'):

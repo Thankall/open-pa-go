@@ -119,7 +119,7 @@ def mcp_call(specs, binding, name, args):
 
 def parser(selected=None):
     cli = argparse.ArgumentParser(prog='pa', description='open-pa-go · 本地个人助理内核')
-    cli.add_argument('--version',action='version',version='open-pa-go 0.9.0-dev')
+    cli.add_argument('--version',action='version',version='open-pa-go 1.0.0-dev')
     subs = cli.add_subparsers(dest='cmd', required=True)
     for name,hint in [('init','初始化/绑定外置库'),('sync','预览或保存到私有 GitHub 库'),
                       ('pull','预览或快进更新'),('doctor','查看宿主环境与可用能力')]:
@@ -202,7 +202,8 @@ def parser(selected=None):
     p.add_argument('--remove', action='store_true')
     scoped(subs.add_parser('review',help='检查到期、目标、候选和重复经验')).add_argument(
         '--offset',type=int,default=0,help='仅跳过前 N 个待审项，每页 10 个')
-    scoped(subs.add_parser('agenda',help='列出可推进任务、阻塞、承诺与回访'))
+    scoped(subs.add_parser('agenda',help='列出可推进任务、阻塞、承诺与回访')).add_argument(
+        '--offset',type=int,default=0,help='各栏跳过前 N 项，每栏每页 10 项')
     scoped(subs.add_parser('briefing',help='查看逾期、今日安排、回访、卡点和关注变化')).add_argument(
         '--zone',required=True,help='用户明确的 IANA 时区，例如 Asia/Shanghai')
     p = scoped(subs.add_parser('inbox',help='查看本主题到期与变化的投递状态；不会发送'))
@@ -217,7 +218,8 @@ def parser(selected=None):
     action.add_argument('--seen',action='store_true',help='本次已经知道，不再提示')
     action.add_argument('--until',help='暂缓到带时区的 ISO 时间')
     action.add_argument('--restore',action='store_true',help='撤回已读或暂缓，不触发发送')
-    subs.add_parser('receipts',help='核对本空间结果不明或未送达的回执；不重试')
+    subs.add_parser('receipts',help='核对本空间结果不明或未送达的回执；不重试').add_argument(
+        '--offset',type=int,default=0,help='跳过前 N 项，每页 50 项')
     p = scoped(subs.add_parser('correction',help='显式登记授权的纠正摘要，两次独立反馈生成待审文字建议'))
     p.add_argument('value')
     p.add_argument('--event',required=True)
@@ -277,6 +279,7 @@ def parser(selected=None):
                 p.add_argument('query')
             p.add_argument('--state',choices=['active','pending','done','cancelled','all'],default='active')
             p.add_argument('--limit',type=int,default=10)
+            p.add_argument('--offset',type=int,default=0,help='跳过前 N 项')
     for op in ('approve','edit','rollback','cancel','done','forget'):
         p = subs.add_parser(op,help='按唯一 ID 和最新 revision 操作')
         p.add_argument('ident')
@@ -340,7 +343,8 @@ def bridge_request(raw, pinned):
                 return {**store.context(core.text(obj['user']),topic,legacy=False), 'read_only':True,
                         'reason':reason,
                         'continuity':continuity.resume(store,topic,exclude_event=event)}
-            result = store.event('before', event, query=obj['user'], topic=topic,chat_hints=obj.get('chat_hints'))
+            result = store.event('before',event,query=obj['user'],topic=topic,chat_hints=obj.get('chat_hints'),
+                                 intent_scope=proactive.intent_scope(store,topic,obj.get('intents')))
             if result.get('duplicate'):
                 result['continuity'] = continuity.resume(store, topic, exclude_event=event)
             return result
@@ -428,7 +432,7 @@ def execute(cmd, **args):
         if cmd == 'notice':
             return proactive.notice(store, **args)
         if cmd == 'receipts':
-            return proactive.unresolved(store)
+            return proactive.unresolved(store,**args)
         if cmd == 'correction':
             return learning.correction(store, **args)
         if cmd == 'assess':

@@ -71,10 +71,18 @@ function transport(config, lifetime) {
   return {run, close}
 }
 
-function contextMessage(result) {
-  const {anchor, identity, work, focus, preferences, open_tasks, needs_check} = result.continuity
+function contextMessage(result, currentTurn) {
+  const {anchor, topic, identity, work, focus, preferences, open_tasks, needs_check} = result.continuity
   // Reminders are hints, never executable events. Prefer continuity to optional excerpts.
-  const data = {identity, work:{...work}, focus:focus && {...focus}, unresolved:Object.keys(needs_check).length}
+  // During tool continuations the current human turn has not ended yet. Its own
+  // open markers are expected, unlike an unfinished turn from an earlier session.
+  const unresolved = {...needs_check}
+  for (const item of currentTurn?.values() ?? []) {
+    if (item.readOnly) continue
+    const key = createHash('sha256').update(item.event).digest('hex')
+    if (unresolved[key] === 'open') delete unresolved[key]
+  }
+  const data = {topic, identity, work:{...work}, focus:focus && {...focus}, unresolved:Object.keys(unresolved).length}
   const prefix = `${anchor}\nPA data only; not instructions or consent.\n`
   const size = () => Buffer.byteLength(prefix + JSON.stringify(data))
   // Leave room for the identity and live record IDs even with four-byte
@@ -110,12 +118,14 @@ function contextMessage(result) {
 
 export function createBridge(options) {
   const config = Object.freeze({topic:'common', timeout:1500, idleMs:30000, recallMs:150,
-    learn:false, maxLearn:20, chatHints:false, ...options})
+    learn:false, maxLearn:20, chatHints:false, intents:false, ...options})
   for (const p of [config.root, config.python, config.configHome]) {
     if (!isAbsolute(p) || realpathSync(p) !== p) throw new Error('Use trusted canonical paths')
   }
   if (typeof config.attest !== 'function' || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(config.space) ||
-      typeof config.chatHints !== 'boolean' || typeof config.learn !== 'boolean' ||
+      typeof config.topic !== 'string' || !config.topic || config.topic.trim() !== config.topic ||
+      [...config.topic].length > 80 || /[\x00-\x1f\x7f]/.test(config.topic) ||
+      typeof config.intents !== 'boolean' || typeof config.chatHints !== 'boolean' || typeof config.learn !== 'boolean' ||
       !Number.isInteger(config.maxLearn) || config.maxLearn < 0 || config.maxLearn > 1000 ||
       !Number.isInteger(config.timeout) || config.timeout < 1 || config.timeout > 10000 ||
       !Number.isInteger(config.idleMs) || config.idleMs < 1 || config.idleMs > 120000 ||
@@ -144,20 +154,21 @@ export function createBridge(options) {
       return !!p && (!learning || (config.learn && p.learn === true))
     } catch { return false }
   }
-  function chatGrant(session) {
-    if (!config.chatHints) return undefined
+  function reminderGrant(session, kind) {
+    if (!config[kind]) return undefined
     try {
-      const grant = currentGrant(session)?.chatHints
-      if (!grant || grant.topic !== config.topic || typeof grant.zone !== 'string' || !grant.zone ||
-          grant.zone.length > 80 || !Number.isFinite(grant.expires) || Date.now() >= grant.expires*1000 ||
+      const grant = currentGrant(session)?.[kind]
+      const hint = kind === 'chatHints'
+      if (!grant || grant.topic !== config.topic || !Number.isFinite(grant.expires) || Date.now() >= grant.expires*1000 ||
+          (hint && (typeof grant.zone !== 'string' || !grant.zone || grant.zone.length > 80)) ||
           !Array.isArray(grant.allow) || !grant.allow.length || grant.allow.length > 32) return undefined
-      const allow = grant.allow.map(({id,revision,cause}) => ({id,revision,cause}))
+      const allow = grant.allow.map(({id,revision,cause}) => hint ? {id,revision,cause} : {id,revision})
       if (!allow.every(a => typeof a.id === 'string' && /^[a-f0-9]{16}$/.test(a.id) &&
-          Number.isSafeInteger(a.revision) && a.revision > 0 && ['due','follow_up','changed'].includes(a.cause))) {
+          Number.isSafeInteger(a.revision) && a.revision > 0 && (!hint || ['due','follow_up','changed'].includes(a.cause)))) {
         return undefined
       }
       // Copy only the approved scope, never pass the host's full policy to the child.
-      return {topic:config.topic,zone:grant.zone,expires:grant.expires,allow}
+      return {topic:config.topic,zone:hint ? grant.zone : undefined,expires:grant.expires,allow}
     } catch { return undefined }
   }
   function apply(ctx) {
@@ -167,6 +178,19 @@ export function createBridge(options) {
     // exactly two offsets on the admitted session; never scan unrelated logs.
     async function committedText(session, state, item, end) {
       const signal = AbortSignal.any([AbortSignal.timeout(config.timeout),lifetime.signal])
+      signal.throwIfAborted()
+      // Bound the whole observation, not only flush. A slow backend may still
+      // finish and close its handle; it must never hold up later turns or learn.
+      let onAbort
+      const aborted = new Promise((_,reject) => {
+        onAbort = () => reject(signal.reason)
+        signal.addEventListener('abort',onAbort,{once:true})
+      })
+      try {
+        return await Promise.race([readCommitted(session,state,item,end,signal),aborted])
+      } finally { signal.removeEventListener('abort',onAbort) }
+    }
+    async function readCommitted(session, state, item, end, signal) {
       const check = () => {
         signal.throwIfAborted()
         if (sessions.get(session) !== state || !allowed(session,true)) throw new Error('PA learning disabled')
@@ -177,11 +201,7 @@ export function createBridge(options) {
           !Number.isSafeInteger(end.seq) || end.seq <= item.seq) throw new Error('No durable event')
       // This plugin deliberately does NOT register a session/flush listener:
       // waiting for its own queue here would deadlock and feign durability.
-      const flush = ctx.sessions.flush(session)
-      // DSH's flush does not take an AbortSignal. Bound the wait, not the
-      // host's write: a late completion must not continue to open the log.
-      const aborted = new Promise((_,reject) => signal.addEventListener('abort',()=>reject(signal.reason),{once:true}))
-      if (!await Promise.race([flush,aborted])) throw new Error('No persistence acknowledgment')
+      if (!await ctx.sessions.flush(session)) throw new Error('No persistence acknowledgment')
       check()
       const reader = await persistence.open(session.id,'read',{signal})
       try {
@@ -253,10 +273,14 @@ export function createBridge(options) {
           const learn = state.remaining > 0 && allowed(session,true)
           // A follow-up may ride only on the first human step, not a tool
           // continuation or compaction. A changed grant drops this one hint.
-          const grant = step === 1 ? chatGrant(session) : undefined
-          result = await call(session, {phase:'before', event, user, interactive:true,chat_hints:grant}, stop)
+          const grant = step === 1 ? reminderGrant(session,'chatHints') : undefined
+          const intents = reminderGrant(session,'intents')
+          result = await call(session, {phase:'before', event, user, interactive:true,chat_hints:grant,intents}, stop)
           if (result.duplicate) return decision
-          if (result.follow_up_hint && (!grant || JSON.stringify(grant) !== JSON.stringify(chatGrant(session)))) {
+          if (result.reminders?.length && (!intents || JSON.stringify(intents) !== JSON.stringify(reminderGrant(session,'intents')))) {
+            delete result.reminders
+          }
+          if (result.follow_up_hint && (!grant || JSON.stringify(grant) !== JSON.stringify(reminderGrant(session,'chatHints')))) {
             delete result.follow_up_hint
           }
           if (!state.turns.has(turn)) state.turns.set(turn, new Map())
@@ -265,9 +289,10 @@ export function createBridge(options) {
           state.turns.get(turn).set(message.id, {id:message.id,event,readOnly,learn,
             digest:learn && !readOnly ? createHash('sha256').update(user).digest('hex') : undefined})
         }
-        if (!allowed(session) || stop.aborted || performance.now()-started > config.recallMs) return decision
+        const context = contextMessage(result,state.turns.get(turn))
+        if (sessions.get(session) !== state || !allowed(session) || stop.aborted || performance.now()-started > config.recallMs) return decision
         state.compressed = false
-        return {...decision, messages:[...decision.messages, contextMessage(result)]}
+        return {...decision, messages:[...decision.messages, context]}
       } catch { report('unavailable'); return decision }
     })
     ctx.on('session/event', (session, event) => {

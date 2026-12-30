@@ -131,12 +131,13 @@ def notice(store, ident, cause, revision, topic='common', *, seen=False, until=N
             'until':choices.get(cause,{}).get('until'),'schedule_changed':False,'sent':False}
 
 
-def unresolved(store):
+def unresolved(store,offset=0):
     # Keep uncertain receipts discoverable even if the originating watch was removed.
+    require(type(offset) is int and offset>=0,'列表起点不能为负数')
     rows = [{'key':k, **v} for k,v in store.state.get('receipts',{}).items()
             if v['status'] in ('reserved','unknown','accepted')]
-    rows.sort(key=lambda r:r['updated'])
-    return {'items':rows[:50], 'more':len(rows)>50, 'retry':False}
+    rows.sort(key=lambda r:(r['updated'],r['key']))
+    return {'items':rows[offset:offset+50], 'more':len(rows)>offset+50, 'retry':False}
 
 
 @dataclass(frozen=True)
@@ -173,6 +174,22 @@ class Policy:
             return 'cooldown'
         if sum(t > store.now-86400 for t in previous) >= self.daily_limit:
             return 'budget'
+
+
+def intent_scope(store, topic, grant):
+    """The DSH bridge must opt in separately from recall, even on first use after import."""
+    if (not isinstance(grant,dict) or set(grant)!={'topic','expires','allow'} or grant['topic']!=topic
+            or type(grant['expires']) not in (float,int) or not store.now < grant['expires'] < 253402300800
+            or not isinstance(grant['allow'],list) or not 1<=len(grant['allow'])<=32):
+        return frozenset()
+    allowed = set()
+    for rule in grant['allow']:
+        if (not isinstance(rule,dict) or set(rule)!={'id','revision'} or not isinstance(rule['id'],str)
+                or not re.fullmatch('[0-9a-f]{16}',rule['id']) or type(rule['revision']) is not int
+                or rule['revision']<1):
+            return frozenset()
+        allowed.add((rule['id'],rule['revision']))
+    return frozenset(allowed)
 
 
 def reserve_hint(store, topic, query, grant):
