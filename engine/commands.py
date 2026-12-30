@@ -87,6 +87,13 @@ def parser(selected=None):
     subs.add_parser('connect',help='识别宿主线索，预览私有客户端接入配置，不修改配置').add_argument(
         'host',nargs='?',default='auto')
     subs.add_parser('mcp',help='stdio MCP；默认只读').add_argument('--allow-proposals',action='store_true')
+    subs.add_parser('verify',help='只读核验离线资料快照，不查绑定、不恢复').add_argument('source',type=Path)
+    p = subs.add_parser('migrate',help='将明确指定的旧版笔记和资料复制到新库，不切换绑定')
+    p.add_argument('source',type=Path)
+    p.add_argument('destination',type=Path)
+    mode = p.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--preview',action='store_true')
+    mode.add_argument('--confirm')
     for cmd in ('backup','restore'):
         p = subs.add_parser(cmd,help='复制到全新私有目录，不打包、不改绑定')
         if cmd=='restore':
@@ -273,10 +280,10 @@ def execute(cmd, **args):
         specs = tool_specs(args['allow_proposals'])
         serve(specs,lambda name, params: mcp_call(specs,binding,name,params))
         return None
-    if cmd in ('backup','restore'):
+    if cmd in ('backup','restore','verify','migrate'):
         import portable
-        if cmd == 'restore':
-            return portable.restore(**args)
+        if cmd != 'backup':
+            return getattr(portable,cmd)(**args)
         binding = core.bound()
         root = Path(binding['root'])
         with core.locked(root):

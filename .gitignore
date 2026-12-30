@@ -44,6 +44,7 @@
 !/engine/tests/test_mcp.py
 !/engine/tests/test_clients.py
 !/engine/tests/test_portable.py
+!/engine/tests/test_upgrade.py
 !/engine/tests/test_adapters.py
 !/engine/tests/test_pull.py
 !/engine/docs/
@@ -61,3 +62,4 @@
 !/engine/docs/11-主动服务.md
 !/engine/docs/12-经验与技能.md
 !/engine/docs/13-客户端接入.md
+!/engine/docs/14-离线迁移与恢复.md

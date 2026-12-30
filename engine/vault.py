@@ -76,10 +76,17 @@ def regular(path):
     return st
 
 
+def unique_fields(pairs):
+    fields = dict(pairs)
+    require(len(fields) == len(pairs), 'JSON 含重名字段')
+    return fields
+
+
 def load(path):
     require(regular(path).st_size < 8192, '配置或库标识过大')
-    value = json.loads(path.read_text(encoding='utf-8'))
-    require(isinstance(value, dict) and value.get('schema') == 1, '未知配置或资料库版本')
+    value = json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=unique_fields)
+    require(isinstance(value, dict) and type(value.get('schema')) is int and value['schema'] == 1,
+            '未知配置或资料库版本')
     return value
 
 
@@ -90,8 +97,9 @@ def write_new(path, value):
         os.fsync(f.fileno())
 
 
-def validate(root):
+def validate(root, *, staging=False):
     require(root.is_dir(), '资料库不可用；请检查挂载或路径')
+    require(staging or not os.path.lexists(root / '.pa-incomplete'), '复制未完成，不可使用此目录')
     meta = load(root / 'space.json')
     sid = meta.get('space_id')
     require(isinstance(sid, str) and str(uuid.UUID(sid)) == sid, '无效的资料库标识')

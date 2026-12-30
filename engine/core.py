@@ -79,13 +79,15 @@ def locked(root):
         yield
 
 
-def load_state(root, sid):
+def load_state(root, sid, *, strict=False):
     path = root / 'records.json'
     if not os.path.lexists(path):
         return {'schema': 1, 'space_id': sid, 'records': {}, 'events': {}}
     require(vault.regular(path).st_size <= MAX_BYTES, '记录库超出本版容量，停止读写')
-    state = json.loads(path.read_text(encoding='utf-8'))
-    require(isinstance(state, dict) and state.get('space_id') == sid and state.get('schema') == 1
+    options = {'object_pairs_hook':vault.unique_fields} if strict else {}
+    state = json.loads(path.read_text(encoding='utf-8'), **options)
+    require(isinstance(state, dict) and state.get('space_id') == sid
+            and type(state.get('schema')) is int and state['schema'] == 1
             and isinstance(state.get('records'), dict) and isinstance(state.get('events'), dict),
             '记录库格式或身份不匹配')
     for key, row in state['records'].items():
