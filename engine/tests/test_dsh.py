@@ -30,6 +30,35 @@ class HostTests(unittest.TestCase):
         self.assertFalse(self.pa('review')['pending'])
         self.assertEqual(list(self.pa('resume')['needs_check'].values()), ['interrupted'])
 
+    def stream(self, payload):
+        return subprocess.run([sys.executable,'-I','-B','-S',self.cli.app/'pa.py','bridge','--stream'],
+                              input=payload,capture_output=True,env=self.cli.env,cwd=self.cli.home,timeout=10)
+
+    def test_pipe_rejects_scope_change_and_malformed_frames(self):
+        event = dict(phase='resume',space=self.sid,topic='demo',source='human',private=True)
+        def frame(**args):
+            return json.dumps({**event,**args}).encode()+b'\n'
+        for bad in [frame(topic='other'),frame(private=False),frame(space='other'),frame(binding='stale'),
+                    frame()[:-1],b'x'*65537]:
+            proc = self.stream(frame()+bad+frame(phase='before',event='bad',user='not admitted'))
+            self.assertNotEqual(proc.returncode,0)
+            self.assertEqual(len(proc.stdout.splitlines()),1)
+            self.assertFalse((self.cli.data/'records.json').exists())
+
+    def test_read_only_fallback_keeps_intents_and_never_opens_turn(self):
+        self.pa('intent','add','记得检查','--trigger','备份')
+        path = self.cli.data/'records.json'
+        before = path.read_bytes()+b' '*(1024*1024)
+        path.write_bytes(before)
+        event = dict(phase='before',space=self.sid,source='human',private=True,event='big',user='备份',interactive=True)
+        proc = self.stream(json.dumps(event).encode()+b'\n')
+        self.assertEqual(proc.returncode,0,proc.stderr)
+        data = json.loads(proc.stdout)
+        self.assertTrue(data['read_only'])
+        self.assertNotIn('reminders',data)
+        self.assertEqual(before,path.read_bytes())
+        self.assertEqual(self.pa('intent','list')['items'][0]['remaining'],1)
+
     @unittest.skipUnless(os.environ.get('DSH_INSTALL_DIR') and shutil.which('node'),
                          'requires installed DSH and Node')
     def test_real_agent_and_ten_compactions(self):

@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import select
 import statistics
 import subprocess
 import sys
@@ -53,6 +54,29 @@ def benchmark(home):
                                           '--query',query], cwd=home, timeout=10)
         assert json.loads(answer)['items'][0]['id'] == key
     result['cold_cli_ms'] = [round(timed(command)[1],2) for _ in range(5)]
+    cli = Path(__file__).resolve().parents[2]/'pa.py'
+    before = (root/'records.json').read_bytes()
+    request = dict(private=True,source='human',topic='demo',space=core.bound()['space_id'],interactive=True)
+    with subprocess.Popen([sys.executable,'-I','-S','-B',cli,'bridge','--stream'], cwd=home,
+                          stdin=subprocess.PIPE,stdout=subprocess.PIPE) as proc:
+        def exchange(**args):
+            proc.stdin.write(json.dumps({**request,**args}).encode()+b'\n')
+            proc.stdin.flush()
+            if os.name == 'posix' and not select.select([proc.stdout],[],[],10)[0]:
+                proc.kill()
+                raise TimeoutError('synthetic bridge did not respond')
+            return json.loads(proc.stdout.readline(65537))
+        result['pipe_open_resume_ms'] = round(timed(lambda: exchange(phase='resume'))[1],2)
+        samples = []
+        for key,query,_ in cases['short'][:20]:
+            res,ms = timed(lambda: exchange(phase='before',event=key,user=query))
+            assert res['read_only'] and res['items'][0]['id'] == key and not res['continuity']['needs_check']
+            samples.append(ms)
+        proc.stdin.close()
+        assert proc.wait(timeout=10)==0
+        result['pipe_readonly_p95_ms'] = round(statistics.quantiles(samples,n=100,method='inclusive')[94],2)
+        result['pipe_over_150ms'] = sum(ms>150 for ms in samples)
+    assert before == (root/'records.json').read_bytes()
     with core.transaction(now=101) as store:
         _, elapsed = timed(lambda: store.context(cases['short'][0][1], 'demo'))
         result['first_query_ms'] = round(elapsed, 2)

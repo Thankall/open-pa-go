@@ -59,6 +59,8 @@ GitHub 模式先用 `gh auth login --hostname github.com --web --git-protocol ht
 
 自建 DSH 宿主可使用[生命周期桥和离线压缩验收](engine/docs/08-DSH宿主.md)。它使用真实 AgentLoop 与压缩服务，需要宿主能核验私有会话；不是已启用的手机全局插件，也不把工作目录当作用户身份。
 
+DSH 嵌入桥默认给每步召回 150 毫秒，超时继续普通聊天。交互式记录库达到 1 MiB 时只读召回，不自动学习或消耗提醒次数；不影响显式 CLI 操作。
+
 ```sh
 # 绑定后，在个人私有工作区体验
 python3 -I -B pa.py memory add '示例：回答先给结论'

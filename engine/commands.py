@@ -187,7 +187,8 @@ def parser(selected=None):
     hook = subs.add_parser('hook',help='从 stdin 读取真人消息事件 JSON')
     hook.add_argument('phase',choices=['before','after'])
     hook.add_argument('--archive',action='store_true',help='仅已获授权的 after 保存可见消息')
-    subs.add_parser('bridge', help='从 stdin 读取已核验私有宿主的生命周期事件')
+    subs.add_parser('bridge', help='从 stdin 读取已核验私有宿主的生命周期事件').add_argument(
+        '--stream', action='store_true', help='同一私有会话内使用有界 JSON 行，关闭管道即退出')
     return cli
 
 
@@ -204,9 +205,8 @@ def hook_input(phase, archive):
     return dict(common,user=obj['user'],reply=obj.get('reply',''),outcome=obj['outcome'],archive=archive)
 
 
-def bridge():
+def bridge_request(raw, pinned):
     """Pinned, bounded transport for trusted local embeddings, not an authorization API."""
-    raw = sys.stdin.buffer.read(65537)
     require(len(raw) <= 65536, '事件过大')
     obj = json.loads(raw)
     require(isinstance(obj, dict) and obj.get('private') is True and obj.get('source') == 'human'
@@ -214,14 +214,25 @@ def bridge():
     config = vault.load(vault.config_file())
     require(config['space_id'] == obj.get('space') and config['workspace'] == str(vault.WORKSPACE),
             '宿主绑定已变更')
+    scope = core.digest(json.dumps([config[k] for k in ('workspace','mode','path','space_id')]))
+    require(obj.get('binding',scope) == scope and pinned.setdefault('binding',scope) == scope,
+            '宿主范围已变更')
     binding = core.bound()
-    require(binding['space_id'] == obj['space'], '宿主资料库已变更')
+    require(binding['space_id'] == obj['space'] and binding['mode'] == config['mode']
+            and str(vault.data_root(config['mode'], config['path'])) == binding['root'], '宿主资料库已变更')
     topic = core.text(obj.get('topic', 'common'), 80)
+    require(pinned.setdefault('scope',(binding,topic)) == (binding,topic), '会话范围已变更')
     with core.transaction(expected=binding) as store:
         if obj['phase'] == 'resume':
             return {'continuity': continuity.resume(store, topic)}
         event = core.text(obj['event'], 160)
         if obj['phase'] == 'before':
+            # Avoid a whole-vault rewrite on a latency-sensitive chat step. A degraded
+            # read must not consume reminders, open a turn, or trigger after-learning.
+            path = store.root/'records.json'
+            if obj.get('interactive') is True and path.exists() and vault.regular(path).st_size >= 1024*1024:
+                return {**store.context(core.text(obj['user']),topic), 'read_only':True,
+                        'continuity':continuity.resume(store,topic,exclude_event=event)}
             result = store.event('before', event, query=obj['user'], topic=topic)
             if result.get('duplicate'):
                 result['continuity'] = continuity.resume(store, topic, exclude_event=event)
@@ -233,9 +244,24 @@ def bridge():
         return result
 
 
+def bridge(stream=False):
+    if not stream:
+        return bridge_request(sys.stdin.buffer.read(65537), {})
+    # Retain only the approved scope, never a database handle or cached PA state.
+    pinned = {}
+    while raw := sys.stdin.buffer.readline(65537):
+        require(raw.endswith(b'\n'), '宿主事件截断')
+        result = bridge_request(raw, pinned)
+        payload = json.dumps({**result,'binding':pinned['binding']},ensure_ascii=False,allow_nan=False).encode('utf8')
+        require(len(payload) <= 65536,'宿主结果过大')
+        sys.stdout.buffer.write(payload + b'\n')
+        sys.stdout.buffer.flush()
+        del raw, payload, result
+
+
 def execute(cmd, **args):
     if cmd == 'bridge':
-        return bridge()
+        return bridge(**args)
     if cmd in ('doctor','install','uninstall'):
         import adapters
         return getattr(adapters,cmd)(**args)

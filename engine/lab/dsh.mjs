@@ -46,6 +46,15 @@ await ctx.plugin({ name:'pa-test', inject:['llm'], apply(c) {
   c.on('agent/error', ({error}) => console.error(error))
 }})
 await ctx.plugin(bridge.plugin)
+const failures = []
+const limited = createBridge({root, python, configHome, space, timeout:1, recallMs:1,
+  attest(session) {
+    if (session.id !== 'pa-timeout') return null
+    return {privateOwner:true,shared:false,local:true,cwd:root,sessionId:session.id,space}
+  },
+  report(status) { failures.push(status) },
+})
+await ctx.plugin({...limited.plugin,name:'pa-deadline-fixture'})
 const open = sessionId => ctx.agents.create({sessionId, agentOptions:{provider:'offline', model:'fixture'}, meta:{cwd:root}})
 const handle = await open('pa-test')
 const agent = handle.agent
@@ -100,6 +109,13 @@ try {
     assert.ok(!JSON.stringify(request).includes('北星'))
     assert.equal(events.length, previous)
   } finally { await other.dispose() }
+  const slow = await open('pa-timeout')
+  try {
+    const request = await send(slow.agent, '我喜欢超时后的茶')
+    assert.ok(request.some(m => m.content[0]?.text === '我喜欢超时后的茶'))
+    assert.ok(!request.some(m => m.source?.kind === 'open-pa-go'))
+    assert.ok(failures.includes('unavailable'))
+  } finally { await slow.dispose() }
   console.log('10 real DSH compactions; 11 fresh PA contexts; excluded session isolated')
 } finally {
   await handle.dispose()
