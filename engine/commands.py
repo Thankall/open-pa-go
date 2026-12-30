@@ -7,7 +7,7 @@ from pathlib import Path
 
 import continuity
 import core
-import setup_pa
+import recall
 import vault
 from vault import require
 
@@ -22,7 +22,8 @@ def tool_specs(writable=False):
     query = {**topic,'query':string}
     kinds = ['memory','profile','knowledge','goal','task','lesson','skill']
     tools = [spec('context','召回少量相关资料；resume=true 另取身份与工作状态。仅供参考。',
-                  {**query, 'resume':{'type':'boolean'}},['query']),
+                  {**query, 'resume':{'type':'boolean'}, 'expand':{'type':'array','maxItems':4,
+                   'items':{'type':'string','minLength':1,'maxLength':64}}},['query']),
              spec('search','在已绑定的私有空间检索指定类别的有效记录。',
                   {**query,'kind':{'type':'string','enum':kinds}},['query']),
              spec('review','查看到期事项、待审候选和可复用经验，不执行操作。',topic,[])]
@@ -42,12 +43,17 @@ def mcp_call(specs, binding, name, args):
         if field['type'] == 'boolean':
             require(type(v) is bool, '类型错误')
             continue
+        if field['type'] == 'array':
+            require(isinstance(v, list) and len(v) <= field['maxItems'], '扩展词过多')
+            for item in v:
+                core.text(item, 64)
+            continue
         core.text(v,field.get('maxLength',80))
         require('enum' not in field or v in field['enum'], '类型错误')
     with core.transaction(expected=binding) as store:
         if name == 'pa_context':
             topic = args.get('topic', 'common')
-            result = store.context(args['query'], topic)
+            result = store.context(args['query'], topic, args.get('expand', []))
             if args.get('resume'):
                 result['continuity'] = continuity.resume(store, topic)
             return result
@@ -60,7 +66,7 @@ def mcp_call(specs, binding, name, args):
         return {'id':row['id'], 'state':row['state']}
 
 
-def parser():
+def parser(selected=None):
     cli = argparse.ArgumentParser(prog='pa', description='open-pa-go · 本地个人助理内核')
     cli.add_argument('--version',action='version',version='open-pa-go 0.6.0')
     subs = cli.add_subparsers(dest='cmd', required=True)
@@ -90,17 +96,36 @@ def parser():
             scoped(p).add_argument('--focus', help='同主题进行中的目标或任务 ID')
         for field, limit in fields.items():
             p.add_argument('--' + field.replace('_', '-'), help=f'单行摘要，最多 {limit} 字；空串清除此项')
-    scoped(subs.add_parser('context',help='只读召回，不消耗意图次数')).add_argument('--query',required=True)
+    p = scoped(subs.add_parser('context',help='只读召回，不消耗意图次数'))
+    p.add_argument('--query',required=True)
+    p.add_argument('--expand', action='append', default=[], help='宿主提供的补充短语，最多四个')
+    scoped(subs.add_parser('organize',help='只读检查本主题的冲突、重复与过期项'))
+    p = subs.add_parser('resolve',help='按双方版本用同键候选更正旧值')
+    p.add_argument('ident')
+    p.add_argument('--revision', type=int, required=True)
+    p.add_argument('--current', required=True)
+    p.add_argument('--expected', type=int, required=True)
+    p = subs.add_parser('relate',help='创建或移除一条单向关联')
+    p.add_argument('ident')
+    p.add_argument('target')
+    p.add_argument('--revision', type=int, required=True)
+    p.add_argument('--remove', action='store_true')
     scoped(subs.add_parser('review',help='检查到期、目标、候选和重复经验'))
     for kind in core.KINDS:
+        if selected is not None and kind != selected:
+            continue
         ops = subs.add_parser(kind).add_subparsers(dest='op', required=True)
         p = scoped(ops.add_parser('add'))
         p.add_argument('value',metavar='TEXT')
         p.add_argument('--source',default='user')
         p.add_argument('--candidate',action='store_true')
         p.add_argument('--expires')
+        if kind in ('memory','profile','knowledge'):
+            p.add_argument('--key',required=kind=='profile')
+            p.add_argument('--category',choices=recall.TYPES)
+            p.add_argument('--importance', type=int, choices=range(1,6), default=3)
         if kind == 'profile':
-            p.add_argument('--key',required=True)
+            p.add_argument('--facet', choices=recall.FACETS)
         if kind in ('goal','task','watch'):
             p.add_argument('--due')
         if kind == 'task':
@@ -209,7 +234,13 @@ def execute(cmd, **args):
         if cmd in ('identity', 'checkpoint', 'resume', 'reconcile'):
             return getattr(continuity, cmd)(store, **args)
         if cmd == 'context':
-            return store.context(core.text(args['query']), args['topic'])
+            return store.context(core.text(args['query']), args['topic'], args['expand'])
+        if cmd == 'resolve':
+            return recall.combine(store, **args)
+        if cmd == 'relate':
+            return recall.link(store, **args)
+        if cmd == 'organize':
+            return recall.organize(store, **args)
         if cmd == 'review':
             return store.review(**args)
         if cmd in core.KINDS:
@@ -226,11 +257,14 @@ def execute(cmd, **args):
 
 def main(argv):
     if argv and argv[0] in ('init','sync','pull'):
+        import setup_pa
         if argv[0]=='init' and any(a in ('sync','pull') for a in argv[1:2]):
             print('请单独使用 pa.py sync 或 pa.py pull', file=sys.stderr)
             return 2
         return setup_pa.main(argv[1:] if argv[0]=='init' else argv)
-    args = parser().parse_args(argv)
+    # Cold invocations needn't materialize every unrelated record subcommand.
+    selected = argv[0] if argv and argv[0] in (*core.KINDS, 'context', 'resume', 'hook', 'bridge') else None
+    args = parser(selected).parse_args(argv)
     try:
         result = execute(**vars(args))
         if result is not None:

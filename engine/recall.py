@@ -1,0 +1,233 @@
+"""Local lexical retrieval. The disposable index contains no copies on disk."""
+from collections import defaultdict
+from heapq import nlargest
+import math
+import re
+import unicodedata
+
+from vault import require
+
+
+TYPES = ('fact', 'episode', 'prospective', 'procedure', 'preference', 'decision', 'idea', 'inference')
+FACETS = ('interest', 'habit', 'preference', 'decision', 'need', 'fact')
+RECALLABLE = {'profile', 'memory', 'knowledge', 'lesson', 'skill', 'goal', 'task'}
+DEFAULTS = {'profile':'preference', 'lesson':'procedure', 'skill':'procedure', 'archive':'episode',
+            'goal':'prospective', 'task':'prospective', 'intent':'prospective', 'watch':'prospective'}
+HALF_LIFE = {'episode':30, 'idea':14, 'preference':180, 'procedure':365, 'decision':365}
+
+
+def norm(value):
+    return unicodedata.normalize('NFKC', value).strip().casefold()
+
+
+def terms(value):
+    value = norm(value)
+    tokens = set(re.findall(r'[a-z0-9_]+', value))
+    for part in re.findall(r'[\u3400-\u9fff]+', value):
+        tokens.update(part[i:i+2] for i in range(len(part)-1))
+    return tokens
+
+
+def classify(value):
+    """Conservative, single-sentence extraction. Never creates a task or an active fact."""
+    if not 3 <= len(value) <= 500 or re.search(r'[\n\r?？「」“”`]|^(?:不要|别|取消|假设)', value):
+        return None
+    for prefix, category in [
+        (r'我(?:喜欢|偏好|习惯)|i prefer\b', 'preference'),
+        (r'我(?:决定|已决定)|i decided\b', 'decision'),
+        (r'我(?:在考虑|想试试|也许想)|i might\b', 'idea'),
+        (r'我今天(?:完成|遇到)|今天我(?:完成|遇到)', 'episode'),
+        (r'下次我(?:需要|应该)', 'prospective'),
+        (r'(?:请)?记住(?:步骤|流程)', 'procedure'),
+        (r'(?:请)?记住|remember\b', 'fact'),
+    ]:
+        if re.fullmatch('(?:' + prefix + r')\s*[:：]?\s*\S.{0,498}', value, re.I):
+            return category
+    return None
+
+
+def category(row):
+    return row.get('category', DEFAULTS.get(row['kind'], 'fact'))
+
+
+def importance(row, now):
+    age = max(0, now - row['updated']) / 86400
+    recency = 2 ** (-age / HALF_LIFE.get(category(row), 120))
+    return row.get('importance', 3) * 0.4 + recency
+
+
+def validate(state):
+    for row in state['records'].values():
+        if not any(k in row for k in ('importance','category','facet','related','key')):
+            continue
+        rank = row.get('importance', 3)
+        require(type(rank) is int and 1 <= rank <= 5 and category(row) in TYPES, '无效记忆类别或重要度')
+        require(category(row) != 'inference' or row['state'] != 'active', '推测不能作为已确认事实')
+        require('facet' not in row or (row['kind'] == 'profile' and row['facet'] in FACETS), '画像维度无效')
+        require('key' not in row or isinstance(row['key'], str), '记忆键无效')
+        links = row.get('related', [])
+        require(isinstance(links, list) and len(links) <= 8 and all(
+            isinstance(k, str) and k != row['id'] and k in state['records'] and
+            state['records'][k]['topic'] == row['topic'] for k in links), '关联记忆无效')
+    suppressed = state.get('suppressed', {})
+    require(isinstance(suppressed, dict) and all(re.fullmatch('[a-f0-9]{64}', k) for k in suppressed),
+            '遗忘标记无效')
+
+
+def fingerprint(topic, value):
+    from core import digest
+    return digest(topic + '\0' + norm(value))
+
+
+def suppress(store, row):
+    if row['kind'] not in ('memory', 'profile', 'knowledge', 'lesson', 'archive'):
+        return
+    blocked = store.state.setdefault('suppressed', {})
+    blocked[fingerprint(row['topic'], row['text'])] = store.now
+    if 'key' in row:
+        blocked[fingerprint(row['topic'], row['key'] + ': ' + row['text'])] = store.now
+    for other in store.rows.values():
+        if other is not row and other['topic'] == row['topic'] and other['state'] == 'pending' and (
+                other['kind'] == row['kind'] and norm(other['text']) == norm(row['text'])):
+            store.mark(other, state='cancelled', text='[removed]')
+
+
+def excluded(store, topic, value):
+    markers = store.state.get('suppressed', {})
+    return bool(markers) and any(fingerprint(t, value) in markers for t in {topic, 'common'})
+
+
+def conflict(store, row):
+    if 'key' not in row:
+        return None
+    return next((r for r in store.rows.values() if r['id'] != row.get('id') and
+                 r['kind'] == row['kind'] and r['topic'] == row['topic'] and
+                 r.get('key') == row['key'] and store.active(r)), None)
+
+
+def combine(store, ident, revision, current, expected):
+    """Explicitly accept a conflicting proposed correction with CAS on both sides."""
+    row = store.row(ident, revision)
+    old = store.row(current, expected)
+    require(row['state'] == 'pending' and row.get('expires', math.inf) > store.now
+            and category(row) != 'inference' and conflict(store, row) is old, '不是可替换的同键候选')
+    require(norm(old['text']) != norm(row['text']), '内容相同，无需更正')
+    suppress(store, old)
+    for field in ('expires', 'facet', 'category', 'importance'):
+        if field in row:
+            old[field] = row[field]
+    detach(store, ident)
+    del store.rows[ident]
+    store.index = None
+    return store.mark(old, text=row['text'], source='user:confirmed', evidence=row.get('evidence', 'manual'))
+
+
+def detach(store, ident):
+    for row in store.rows.values():
+        if ident in row.get('related', ()):
+            store.mark(row, related=[k for k in row['related'] if k != ident])
+
+
+def link(store, ident, revision, target, remove=False):
+    row = store.row(ident, revision)
+    other = store.row(target)
+    require(row['kind'] in RECALLABLE and other['kind'] in RECALLABLE and row['topic'] == other['topic']
+            and ident != target and (remove or store.active(row) and store.active(other)), '只能关联同主题的有效记录')
+    links = set(row.get('related', []))
+    if remove:
+        links.discard(target)
+    else:
+        links.add(target)
+    require(len(links) <= 8, '每条记录最多关联八条')
+    return store.mark(row, related=sorted(links))
+
+
+def organize(store, topic):
+    groups = defaultdict(list)
+    result = {'duplicates':[], 'conflicts':[], 'expired':[]}
+    for row in store.rows.values():
+        if row['topic'] != topic or row['state'] not in ('active', 'pending'):
+            continue
+        if row.get('expires', math.inf) <= store.now:
+            result['expired'].append(row['id'])
+            continue
+        if row['kind'] not in RECALLABLE:
+            continue
+        key = (row['kind'], row.get('key'), category(row), norm(row['text']))
+        groups[key].append(row['id'])
+        if row['state'] == 'pending' and (old := conflict(store, row)):
+            result['conflicts'].append({'current':old['id'], 'proposal':row['id']})
+    result['duplicates'] = [ids[:10] for ids in groups.values() if len(ids) > 1]
+    return {k:v[:20] for k,v in result.items()}
+
+
+class Index:
+    """Lazy per-snapshot inverted index. Validate all hits against authoritative rows."""
+    def __init__(self, rows):
+        self.words = defaultdict(set)
+        self.bodies = {}
+        self.fallback = set()
+        budget = 250000
+        for ident, row in rows.items():
+            body = norm(row.get('key', '') + ' ' + row['text'])
+            self.bodies[ident] = body
+            if budget <= 0:
+                self.fallback.add(ident)
+                continue
+            keys = terms(body)
+            for key in keys:
+                self.words[key].add(ident)
+            budget -= len(keys)
+
+    def candidates(self, queries):
+        # Preserve substring matches (including partial ASCII words) even without a token hit.
+        matches = set(self.fallback)
+        for q in queries:
+            for key in terms(q):
+                matches.update(self.words.get(key, ()))
+            if not re.search(r'[\u3400-\u9fff]{2}', q):
+                matches.update(k for k,v in self.bodies.items() if q in v)
+        return matches
+
+
+def search(store, query, kind, topic, limit, state, expand=()):
+    from core import text
+    require(1 <= limit <= 50, '返回数量应为 1–50')
+    require(isinstance(expand, (list, tuple)) and len(expand) <= 4, '最多提供四个扩展词')
+    queries = [norm(text(query))] + [norm(text(q, 64)) for q in expand] if query else []
+    if queries and store.index is None and store.queried:
+        store.index = Index(store.rows)
+    if queries:
+        store.queried = True
+    candidates = store.index.candidates(queries) if queries and store.index else store.rows
+    tokens = [terms(q) for q in queries]
+    # For a single Chinese bigram the substring test is already exhaustive.
+    simple = len(queries) == 1 and bool(re.fullmatch(r'[\u3400-\u9fff]{1,2}', queries[0]))
+
+    def scored():
+        for ident in candidates:
+            row = store.rows[ident]
+            if row['topic'] not in ('common',topic) or (row['kind'] != kind if kind else row['kind'] not in RECALLABLE):
+                continue
+            if state != 'all' and (not store.active(row) if state == 'active' else row['state'] != state):
+                continue
+            score = 0
+            if queries:
+                body = store.index.bodies[ident] if store.index else norm(row.get('key', '') + ' ' + row['text'])
+                if queries[0] in body:
+                    score = 24 + len(queries[0]) / max(1,len(body))
+                elif simple:
+                    continue
+                elif any(q in body for q in queries[1:]):
+                    score = 19
+                else:
+                    # One-shot CLI queries need not allocate a full positional index.
+                    if not store.index and not any(t in body for keys in tokens for t in keys):
+                        continue
+                    words = terms(body)
+                    score = min(14, max(len(words & t) for t in tokens))
+                if not score:
+                    continue
+                score += importance(row, store.now) + (0.5 if row['topic'] == topic else 0)
+            yield score, row['updated'], ident
+    return [store.rows[i] for _,_,i in nlargest(limit, scored())]

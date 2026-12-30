@@ -10,10 +10,11 @@ import re
 import struct
 import sys
 import tempfile
-import unicodedata
 import uuid
 
 import continuity
+import recall
+from recall import norm, terms
 import vault
 from vault import require
 
@@ -29,10 +30,6 @@ def text(value, limit=4000):
             f'文本不可为空，最长 {limit} 字符')
     require(not SECRET.search(value), '发现疑似敏感凭据，拒绝保存或处理')
     return value.strip()
-
-
-def norm(value):
-    return unicodedata.normalize('NFKC', value).strip().casefold()
 
 
 def timestamp(value):
@@ -99,11 +96,13 @@ def load_state(root, sid):
         if row['kind']=='intent':
             require(isinstance(row.get('trigger'),str) and isinstance(row.get('remaining'),int), '意图不完整')
     continuity.validate(state)
+    recall.validate(state)
     return state
 
 
 def save_state(root, state):
     continuity.validate(state)
+    recall.validate(state)
     payload = (json.dumps(state, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + '\n').encode()
     require(len(payload) <= MAX_BYTES, '记录库已满，未写入')
     # No persistent sidecar/index. Readers see the old or the new snapshot, never a mix.
@@ -117,13 +116,6 @@ def save_state(root, state):
             os.replace(tmp, root / 'records.json')
         finally:
             tmp.unlink(missing_ok=True)
-
-
-def terms(value):
-    tokens = set(re.findall(r'[a-z0-9_]+', norm(value)))
-    for part in re.findall(r'[\u3400-\u9fff]+', norm(value)):
-        tokens.update(part[i:i+2] for i in range(len(part)-1))
-    return tokens
 
 
 def relevance(query, body):
@@ -143,6 +135,8 @@ class Core:
         self.rows = state['records']
         self.now = now
         self.dirty = False
+        self.index = None
+        self.queried = False
 
     def active(self, row):
         return row['state'] == 'active' and row.get('expires', float('inf')) > self.now
@@ -155,6 +149,8 @@ class Core:
         return row
 
     def mark(self, row, **changes):
+        if 'text' in changes:
+            self.index = None
         if 'text' in changes or changes.get('state') in ('cancelled', 'done'):
             continuity.invalidate(self, row)
         row.update(changes, updated=self.now, revision=row['revision'] + 1)
@@ -162,16 +158,31 @@ class Core:
         return row
 
     def add(self, kind, value, *, topic='common', source='user', key=None, candidate=False,
-            due=None, expires=None, parent=None, trigger=None, cooldown=0, times=None):
+            due=None, expires=None, parent=None, trigger=None, cooldown=0, times=None,
+            category=None, importance=3, facet=None, evidence=None):
         require(kind in KINDS, '未知类型')
         value, topic, source = text(value), text(topic, 80), text(source, 160)
         row = dict(kind=kind, text=value, topic=topic, source=source, revision=1,
                    state='pending' if candidate or kind == 'skill' else 'active',
                    created=self.now, updated=self.now)
-        if kind == 'profile':
+        require(type(importance) is int and 1 <= importance <= 5, '重要程度必须为 1–5')
+        if importance != 3:
+            row['importance'] = importance
+        if category is not None:
+            require(category in recall.TYPES and kind in ('memory', 'profile', 'knowledge'), '不支持的类别')
+            row['category'] = category
+            if category == 'inference':
+                row['state'] = 'pending'
+                candidate = True
+        if evidence:
+            row['evidence'] = text(evidence, 80)
+        if facet:
+            require(kind == 'profile' and facet in recall.FACETS, '无效画像维度')
+            row['facet'] = facet
+        if kind == 'profile' or kind in ('memory','knowledge') and key is not None:
             row['key'] = norm(text(key, 80))
         else:
-            require(key is None, '只有画像支持 --key')
+            require(key is None, '只有画像、记忆和知识支持 --key')
         if due:
             require(kind in ('goal','task','watch'), '只有目标、任务和关注可设到期时间')
             row['due'] = timestamp(due)
@@ -201,12 +212,15 @@ class Core:
                 continue
             if kind == 'lesson' and norm(value) == norm(existing['text']) and self.active(existing) and not candidate:
                 return self.mark(existing, observations=existing.get('observations', 1) + 1)
-            fields = ('text','trigger','due','parent','expires','state','cooldown')
-            if kind != 'archive' and all(row.get(f) == existing.get(f) for f in fields):
+            fields = ('trigger','due','parent','expires','state','cooldown','facet')
+            same = norm(value) == norm(existing['text']) if kind in ('memory','profile','knowledge') else value == existing['text']
+            if (kind != 'archive' and same and recall.category(row) == recall.category(existing)
+                    and all(row.get(f) == existing.get(f) for f in fields)):
                 return existing
-            if kind == 'profile' and self.active(existing) and not candidate:
-                raise ValueError('同名画像已有值，请按 ID 与版本更正')
+            if 'key' in row and self.active(existing) and not candidate:
+                raise ValueError('同名记录已有值，请按 ID 与版本更正或提交候选')
         row['id'] = uuid.uuid4().hex[:16]
+        self.index = None
         self.rows[row['id']] = row
         self.dirty = True
         return row
@@ -216,6 +230,9 @@ class Core:
         if action == 'forget':
             require(not any(r.get('parent') == ident for r in self.rows.values()), '请先处理关联任务')
             continuity.invalidate(self, row)
+            recall.suppress(self, row)
+            recall.detach(self, ident)
+            self.index = None
             del self.rows[ident]
             self.dirty = True
             return {'forgotten': ident, 'scope': '当前记录；不含旧聊天、其他记录、Git 历史和备份'}
@@ -224,16 +241,18 @@ class Core:
             if row['kind']=='skill':
                 history = row.get('versions',[]) + [row['text']]
                 return self.mark(row, versions=history, text=text(value), state='pending')
-            return self.mark(row, text=text(value), source='user:correction')
+            value = text(value)
+            if norm(value) != norm(row['text']):
+                recall.suppress(self, row)
+            return self.mark(row, text=value, source='user:correction')
         if action == 'rollback':
             require(row['kind']=='skill' and row.get('versions'), '没有可回滚的技能版本')
             versions = row['versions']
             return self.mark(row, versions=versions[:-1], text=versions[-1], state='pending')
         if action == 'approve':
             require(row['state'] == 'pending' and row.get('expires',float('inf')) > self.now, '不是有效候选')
-            if row['kind'] == 'profile':
-                require(not any(r['kind']=='profile' and r['key']==row['key'] and r['topic']==row['topic']
-                                and self.active(r) for r in self.rows.values()), '与已有画像冲突')
+            require(recall.category(row) != 'inference', '推测不可直接批准，请确认后另记事实')
+            require(not recall.conflict(self, row), '与已有同键记录冲突')
             return self.mark(row, state='active')
         if action == 'done':
             require(row['kind'] in ('goal','task') and self.active(row), '仅能完成有效目标或任务')
@@ -243,28 +262,24 @@ class Core:
                 '请先完成或取消子任务')
         return self.mark(row, state='done' if action == 'done' else 'cancelled')
 
-    def search(self, query='', kind=None, topic='common', limit=10, state='active'):
-        require(1 <= limit <= 50, '返回数量应为 1–50')
-        matches = []
-        for row in self.rows.values():
-            if kind and row['kind'] != kind or row['topic'] not in ('common',topic):
-                continue
-            if not kind and row['kind'] not in ('profile','memory','knowledge','lesson','skill','goal','task'):
-                continue
-            if state != 'all' and (not self.active(row) if state == 'active' else row['state'] != state):
-                continue
-            score = relevance(query, row.get('key','') + ' ' + row['text'])
-            if score:
-                matches.append((score, row))
-        matches.sort(key=lambda pair: (pair[0], pair[1]['updated'], pair[1]['id']), reverse=True)
-        return [row for _, row in matches[:limit]]
+    def search(self, query='', kind=None, topic='common', limit=10, state='active', expand=()):
+        return recall.search(self, query, kind, topic, limit, state, expand)
 
-    def context(self, query, topic='common'):
-        matches = self.search(query, topic=topic, limit=4)
+    def context(self, query, topic='common', expand=()):
+        matches = self.search(query, topic=topic, limit=4, expand=expand)
+        if matches and len(matches) < 4:
+            for ident in matches[0].get('related', []):
+                related = self.rows[ident]
+                if (related not in matches and self.active(related) and related['topic'] == matches[0]['topic']
+                        and related['kind'] in recall.RECALLABLE):
+                    matches.append(related)
+                    break
         for profile in self.search(kind='profile', topic=topic, limit=2):
             if profile not in matches:
                 matches.append(profile)
         excerpts = [{'id':r['id'], 'kind':r['kind'], 'revision':r['revision'],
+                     'category':recall.category(r), 'source':r.get('source','unknown')[:80],
+                     'updated':r['updated'],
                      'text':((r['key'] + ': ' if 'key' in r else '') + r['text'])[:300]} for r in matches[:4]]
         # v0.3/v0.4 notes remain human-owned; never rewrite them as structured facts.
         for name in ('记忆.md','事务.md'):
@@ -272,7 +287,8 @@ class Core:
                 break
             with (self.root / name).open(encoding='utf8') as stream:
                 lines = stream.read(65536).splitlines()
-            best = max((s for s in lines if s.strip() and not s.startswith('#')),
+            best = max((s for s in lines if s.strip() and not s.startswith('#') and not SECRET.search(s)
+                        and not recall.excluded(self, topic, s)),
                        key=lambda s: relevance(query, s), default='')
             if relevance(query, best):
                 excerpts.append({'kind':'legacy', 'source': name, 'text':best[:300]})
@@ -301,6 +317,8 @@ class Core:
         key = event_key(action)
         if key in self.state['events'] or action == 'before' and event_key('after') in self.state['events']:
             return {'duplicate':True}
+        if action == 'after':
+            data['evidence'] = key
         result = getattr(self, action)(**data)
         if action in ('before', 'after'):
             continuity.track(self, action, event_id, topic, data.get('outcome', 'completed'))
@@ -326,17 +344,20 @@ class Core:
                 break
         return {**result, 'reminders': hits}
 
-    def after(self, user, reply='', topic='common', archive=False, outcome='completed'):
+    def after(self, user, reply='', topic='common', archive=False, outcome='completed', evidence=None):
         if outcome != 'completed':
             return {'skipped':True}
         user = text(user)
         created = []
         if archive:
             entry = '用户：' + user + '\n助理：' + text(reply)
-            created.append(self.add('archive', entry, topic=topic, source='hook:opt-in')['id'])
-        match = re.fullmatch(r'(?:请记住|记住|我喜欢|我偏好|remember|i prefer)\s*[:：]?\s*(.{2,500})', user, re.I)
-        if match:
-            created.append(self.add('memory', user, topic=topic, source='hook:candidate', candidate=True)['id'])
+            created.append(self.add('archive', entry, topic=topic, source='hook:opt-in', evidence=evidence)['id'])
+        category = recall.classify(user)
+        if category and not recall.excluded(self, topic, user) and not any(
+                self.active(r) and r['topic'] == topic and r['kind'] in ('profile', 'memory')
+                and norm(r['text']) == norm(user) for r in self.rows.values()):
+            created.append(self.add('memory', user, topic=topic, source='hook:candidate',
+                                    category=category, candidate=True, evidence=evidence)['id'])
         return {'record_ids':created}
 
     def observe(self, ident, value):

@@ -6,6 +6,8 @@
 
 首次使用、重开会话或压缩后，在已绑定的本人私有工作区运行 `python3 -I -B pa.py resume`。用 `identity` 和 `checkpoint` 保存授权的偏好与工作进度；不依赖压缩前通知。**恢复命令不等于宿主自动调用**。见[连续性操作与中断核对](engine/docs/07-身份与连续性.md)。
 
+记忆支持七类候选、单独标记的推测、同键冲突核对、关联检索、宿主扩展词、时效与重要度。见[画像、知识和纠错](engine/docs/09-记忆与画像.md)。`organize` 只列出问题，不会后台改写资料。
+
 ## 用一句话初始化
 
 在一个新的空白工作区，向支持 Git 和本地命令的助理发送：
@@ -65,6 +67,7 @@ python3 -I -B pa.py review
 ```sh
 python3 -I -B -m unittest discover -s engine/tests
 python3 -I -B engine/lab/verify.py
+python3 -I -B engine/lab/recall_bench.py
 ```
 
 测试使用临时目录、合成数据与内存数据库，不连接真实远端。提交前检查 `git diff --cached --stat` 和 `git diff --cached`。默认忽略未列入允许清单的新文件；添加新模块需同步更新 `.gitignore`。不要强制添加私人内容。

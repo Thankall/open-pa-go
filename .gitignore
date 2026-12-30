@@ -12,6 +12,7 @@
 !/engine/private_github.py
 !/engine/core.py
 !/engine/continuity.py
+!/engine/recall.py
 !/engine/dsh/
 /engine/dsh/*
 !/engine/dsh/bridge.mjs
@@ -23,12 +24,14 @@
 /engine/lab/*
 !/engine/lab/verify.py
 !/engine/lab/dsh.mjs
+!/engine/lab/recall_bench.py
 !/engine/tests/
 /engine/tests/*
 !/engine/tests/test_vault.py
 !/engine/tests/test_setup.py
 !/engine/tests/test_core.py
 !/engine/tests/test_continuity.py
+!/engine/tests/test_recall.py
 !/engine/tests/test_dsh.py
 !/engine/tests/test_commands.py
 !/engine/tests/test_mcp.py
@@ -45,3 +48,4 @@
 !/engine/docs/06-跨宿主使用.md
 !/engine/docs/07-身份与连续性.md
 !/engine/docs/08-DSH宿主.md
+!/engine/docs/09-记忆与画像.md
