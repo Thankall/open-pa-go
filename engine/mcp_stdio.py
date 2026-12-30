@@ -151,7 +151,7 @@ class _Session:
             return _success(rid, {
                 'protocolVersion': self.version,
                 'capabilities': {'tools': {'listChanged': False}},
-                'serverInfo': {'name': 'open-pa-go', 'version': '0.5.0'},
+                'serverInfo': {'name': 'open-pa-go', 'version': '0.6.0'},
             })
         if not self.ready:
             return _error(-32002, 'Server not initialized', rid)

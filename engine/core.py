@@ -13,6 +13,7 @@ import tempfile
 import unicodedata
 import uuid
 
+import continuity
 import vault
 from vault import require
 
@@ -97,11 +98,13 @@ def load_state(root, sid):
             require(all(isinstance(row.get(k),(int,float)) for k in ('cooldown','available')), '规则不完整')
         if row['kind']=='intent':
             require(isinstance(row.get('trigger'),str) and isinstance(row.get('remaining'),int), '意图不完整')
+    continuity.validate(state)
     return state
 
 
 def save_state(root, state):
-    payload = (json.dumps(state, ensure_ascii=False, sort_keys=True, indent=2) + '\n').encode()
+    continuity.validate(state)
+    payload = (json.dumps(state, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + '\n').encode()
     require(len(payload) <= MAX_BYTES, '记录库已满，未写入')
     # No persistent sidecar/index. Readers see the old or the new snapshot, never a mix.
     with tempfile.NamedTemporaryFile(dir=root, prefix='.pa-', suffix='.tmp', delete=False) as f:
@@ -152,6 +155,8 @@ class Core:
         return row
 
     def mark(self, row, **changes):
+        if 'text' in changes or changes.get('state') in ('cancelled', 'done'):
+            continuity.invalidate(self, row)
         row.update(changes, updated=self.now, revision=row['revision'] + 1)
         self.dirty = True
         return row
@@ -210,6 +215,7 @@ class Core:
         row = self.row(ident, revision)
         if action == 'forget':
             require(not any(r.get('parent') == ident for r in self.rows.values()), '请先处理关联任务')
+            continuity.invalidate(self, row)
             del self.rows[ident]
             self.dirty = True
             return {'forgotten': ident, 'scope': '当前记录；不含旧聊天、其他记录、Git 历史和备份'}
@@ -288,10 +294,18 @@ class Core:
     def event(self, action, event_id, **data):
         # One transaction records both the effect and its deduplication key.
         require(action in ('before','after','observe'), '不支持此类事件')
-        key = digest(json.dumps([action, data.get('ident'), data.get('topic','common'), text(event_id,160)], ensure_ascii=False))
-        if key in self.state['events']:
+        topic = data.get('topic', 'common')
+        event_id = text(event_id, 160)
+        def event_key(phase):
+            return digest(json.dumps([phase, data.get('ident'), topic, event_id], ensure_ascii=False))
+        key = event_key(action)
+        if key in self.state['events'] or action == 'before' and event_key('after') in self.state['events']:
             return {'duplicate':True}
         result = getattr(self, action)(**data)
+        if action in ('before', 'after'):
+            continuity.track(self, action, event_id, topic, data.get('outcome', 'completed'))
+            if action == 'before':
+                result['continuity'] = continuity.resume(self, topic, exclude_event=event_id)
         self.state['events'][key] = self.now
         self.dirty = True
         return result

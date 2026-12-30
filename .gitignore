@@ -11,6 +11,7 @@
 !/engine/setup_pa.py
 !/engine/private_github.py
 !/engine/core.py
+!/engine/continuity.py
 !/engine/adapters.py
 !/engine/mcp_stdio.py
 !/engine/portable.py
@@ -23,6 +24,7 @@
 !/engine/tests/test_vault.py
 !/engine/tests/test_setup.py
 !/engine/tests/test_core.py
+!/engine/tests/test_continuity.py
 !/engine/tests/test_commands.py
 !/engine/tests/test_mcp.py
 !/engine/tests/test_portable.py
@@ -36,3 +38,4 @@
 !/engine/docs/04-外置资料库.md
 !/engine/docs/05-初始化与同步.md
 !/engine/docs/06-跨宿主使用.md
+!/engine/docs/07-身份与连续性.md

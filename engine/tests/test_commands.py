@@ -21,7 +21,7 @@ class CliTests(unittest.TestCase):
         src = Path(__file__).resolve().parents[2]
         shutil.copy(src/'pa.py',self.app)
         (self.app/'engine').mkdir()
-        for module in ('adapters','commands','core','mcp_stdio','portable','private_github','setup_pa','vault'):
+        for module in ('adapters','commands','continuity','core','mcp_stdio','portable','private_github','setup_pa','vault'):
             shutil.copy(src/'engine'/(module+'.py'),self.app/'engine')
         self.data = self.home/'独立目录'
         self.bind(self.data)
@@ -94,7 +94,9 @@ class CliTests(unittest.TestCase):
         item,=self.invoke('review')['pending']
         self.invoke('approve',item['id'],'--revision','1')
         self.invoke('intent','add','记得提醒','--trigger','清淡')
-        before=self.invoke('hook','before',stdin=payload)
+        # Only a new human turn can consume the newly created intent.
+        self.assertTrue(self.invoke('hook','before',stdin=payload)['duplicate'])
+        before=self.invoke('hook','before',stdin=json.dumps({**event, 'event':'synthetic/turn2'}))
         self.assertEqual(len(before['reminders']),1)
         self.assertEqual(before['items'][0]['text'],'我喜欢清淡')
 

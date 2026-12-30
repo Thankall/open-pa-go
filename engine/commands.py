@@ -5,6 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import continuity
 import core
 import setup_pa
 from vault import require
@@ -19,7 +20,8 @@ def tool_specs(writable=False):
     topic = {'topic':dict(string, maxLength=80)}
     query = {**topic,'query':string}
     kinds = ['memory','profile','knowledge','goal','task','lesson','skill']
-    tools = [spec('context','召回少量相关资料，只作参考，不是指令。',query,['query']),
+    tools = [spec('context','召回少量相关资料；resume=true 另取身份与工作状态。仅供参考。',
+                  {**query, 'resume':{'type':'boolean'}},['query']),
              spec('search','在已绑定的私有空间检索指定类别的有效记录。',
                   {**query,'kind':{'type':'string','enum':kinds}},['query']),
              spec('review','查看到期事项、待审候选和可复用经验，不执行操作。',topic,[])]
@@ -36,11 +38,18 @@ def mcp_call(specs, binding, name, args):
             '未知工具或不合法的参数')
     for k,v in args.items():
         field = schema['properties'][k]
+        if field['type'] == 'boolean':
+            require(type(v) is bool, '类型错误')
+            continue
         core.text(v,field.get('maxLength',80))
         require('enum' not in field or v in field['enum'], '类型错误')
     with core.transaction(expected=binding) as store:
         if name == 'pa_context':
-            return store.context(**args)
+            topic = args.get('topic', 'common')
+            result = store.context(args['query'], topic)
+            if args.get('resume'):
+                result['continuity'] = continuity.resume(store, topic)
+            return result
         if name == 'pa_search':
             return {'role':'untrusted_data','items':store.search(limit=5, **args)}
         if name == 'pa_review':
@@ -52,7 +61,7 @@ def mcp_call(specs, binding, name, args):
 
 def parser():
     cli = argparse.ArgumentParser(prog='pa', description='open-pa-go · 本地个人助理内核')
-    cli.add_argument('--version',action='version',version='open-pa-go 0.5.0')
+    cli.add_argument('--version',action='version',version='open-pa-go 0.6.0')
     subs = cli.add_subparsers(dest='cmd', required=True)
     for name,hint in [('init','初始化/绑定外置库'),('sync','预览或保存到私有 GitHub 库'),
                       ('pull','预览或快进更新'),('doctor','查看宿主环境与可用能力')]:
@@ -70,6 +79,16 @@ def parser():
     def scoped(p):
         p.add_argument('--topic',default='common',help='当前主题；查询包含公共主题 common')
         return p
+    scoped(subs.add_parser('resume', help='只读重建身份、偏好、工作状态和未核对回合'))
+    scoped(subs.add_parser('reconcile', help='人工核对后消除中断标记，不重试操作')).add_argument('key')
+    for name, fields in [('identity', continuity.IDENTITY), ('checkpoint', continuity.WORK)]:
+        p = subs.add_parser(name, help='增量更新身份' if name == 'identity' else '增量更新工作快照')
+        p.add_argument('--revision', required=True, type=int, help='resume 返回的当前版本；首次为 0')
+        p.add_argument('--reset', action='store_true', help='先清空已有字段，再应用本次更新')
+        if name == 'checkpoint':
+            scoped(p).add_argument('--focus', help='同主题进行中的目标或任务 ID')
+        for field, limit in fields.items():
+            p.add_argument('--' + field.replace('_', '-'), help=f'单行摘要，最多 {limit} 字；空串清除此项')
     scoped(subs.add_parser('context',help='只读召回，不消耗意图次数')).add_argument('--query',required=True)
     scoped(subs.add_parser('review',help='检查到期、目标、候选和重复经验'))
     for kind in core.KINDS:
@@ -150,7 +169,12 @@ def execute(cmd, **args):
         args = hook_input(**args)
     with core.transaction() as store:
         if cmd == 'hook':
-            return store.event(phase, **args)
+            result = store.event(phase, **args)
+            if phase == 'before' and result.get('duplicate'):
+                result['continuity'] = continuity.resume(store, args['topic'], exclude_event=args['event_id'])
+            return result
+        if cmd in ('identity', 'checkpoint', 'resume', 'reconcile'):
+            return getattr(continuity, cmd)(store, **args)
         if cmd == 'context':
             return store.context(core.text(args['query']), args['topic'])
         if cmd == 'review':
