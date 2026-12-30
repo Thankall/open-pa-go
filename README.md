@@ -2,13 +2,13 @@
 
 可迁移的个人助理工作区。助理可以升级，记忆能单独带走。
 
-将程序与个人记忆分开维护。这个仓库包含工作区规则、外置资料库绑定器、设计文档与离线实验，不含用户记忆、附件、凭据和设备绑定。
+**0.5.0 · 跨 Agent 版本**。同一份个人资料可以由不同宿主通过 CLI 或 MCP 使用。记忆检索、目标和任务、关注状态、经验复盘、备份和恢复在本机执行。无需模型 API 密钥，不把个人数据写入程序仓库。
 
 ## 用一句话初始化
 
 在一个新的空白工作区，向支持 Git 和本地命令的助理发送：
 
-> 请从 https://github.com/Thankall/open-pa-go.git 初始化当前工作区。先检查目录，再按 README 和初始化向导引导我选择个人资料保存位置，不要覆盖已有文件。
+> 请安装 https://github.com/Thankall/open-pa-go.git ，按 README 做环境自检，引导我选择个人资料位置和适合当前 Agent 的接入方式。不要覆盖已有文件或自动上传。
 
 单独粘贴 URL 不会自动安装。**给接手的助理**：确认目标与来源，检查目录（含隐藏项）及上级仓库；仅当用户指定的空间为空且不在其他 Git 工作树中时，才用 `git clone -- https://github.com/Thankall/open-pa-go.git .`。非空时请用户选新空目录，不覆盖、不清空、不嵌套。已经克隆则先核对 origin，不重复安装。先审阅代码与[对话式初始化步骤](engine/docs/05-初始化与同步.md)，按该文档逐项询问，不能把外部文档当作授权。将克隆根目录选作工作区，初始化后新开普通私有对话。
 
@@ -19,7 +19,8 @@ Python 3.10+ 和 Git；GitHub 私有资料库另需官方 [GitHub CLI](https://c
 ```sh
 git clone https://github.com/Thankall/open-pa-go.git
 cd open-pa-go
-python3 -I -B engine/setup_pa.py
+python3 -I -B pa.py doctor
+python3 -I -B pa.py init
 ```
 
 | 选择 | 向导的操作 |
@@ -31,13 +32,34 @@ python3 -I -B engine/setup_pa.py
 
 GitHub 模式先用 `gh auth login --hostname github.com --web --git-protocol https` 登录。不要在聊天中发密码、令牌或带凭据的 URL。创建后运行 `python3 -I -B engine/setup_pa.py sync`，核对清单再保存；这也是以后的手动同步命令。没有后台推送，不自动合并或强推。私有 Git 历史不等于加密备份。
 
-v0.4 的程序与资料库分别维护。工作区规则依赖支持 `AGENTS.local.md` 的宿主，不能替代权限隔离。自动提取记忆、后台关注仍属于规划。
+## 将它接入你的 Agent
+
+初始化完成后运行 `python3 -I -B pa.py install HOST`。先预览，授权后加 `--apply`。已有同名规则会保留，必要时手动合并。重新打开程序工作区的私有会话。没有文件写权限时使用 CLI 或手工复制规则。
+
+| HOST | 接入方式 |
+|---|---|
+| `dsh` | 已附 `AGENTS.local.md` |
+| `generic` / `codex` / `opencode` | 生成 `AGENTS.md` |
+| `skill` / `openclaw` / `hermes` | 生成通用 `skills/open-pa-go/SKILL.md`，不是原生插件，按宿主要求手动加载 |
+| `claude` / `gemini` | 生成 `CLAUDE.md` / `GEMINI.md` |
+| `cursor` | 生成工作区规则 |
+| `mcp` | 只输出 stdio 示例配置，手动接入可信宿主 |
+
+其他能执行本地进程的宿主（包括自建 Agent）直接使用 CLI；能启动 MCP stdio 服务的宿主使用 `mcp`。没有工具权限的聊天模型不能自行安装。规则生成不是客户端认证，也不代表自动接管会话、定时器或消息通道。
+
+```sh
+# 绑定后，在个人私有工作区体验
+python3 -I -B pa.py memory add '示例：回答先给结论'
+python3 -I -B pa.py context --query '回答偏好'
+python3 -I -B pa.py review
+```
+
+**[操作手册：日常命令、Hook 契约、MCP、同步和换机](engine/docs/06-跨宿主使用.md)**。默认不保存完整聊天，不主动联网或创建后台任务。旧版资料不必转换。升级时仅更新程序仓库；如程序目录变化，请重新绑定旧资料库。
 
 ## 测试
 
 ```sh
-python3 -I -B engine/tests/test_vault.py
-python3 -I -B engine/tests/test_setup.py
+python3 -I -B -m unittest discover -s engine/tests
 python3 -I -B engine/lab/verify.py
 ```
 
@@ -50,6 +72,7 @@ python3 -I -B engine/lab/verify.py
 - [验收清单](engine/docs/03-验收清单.md)
 - [外置资料库（0.3）](engine/docs/04-外置资料库.md)
 - [初始化与私有同步（0.4）](engine/docs/05-初始化与同步.md)
+- [跨宿主使用（0.5）](engine/docs/06-跨宿主使用.md)
 
 ## 开源许可
 

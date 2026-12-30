@@ -1,0 +1,340 @@
+"""Host-independent PA records. No network, shell, model calls or background loop."""
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import tempfile
+import unicodedata
+import uuid
+
+import vault
+from vault import require
+
+
+KINDS = ('memory', 'profile', 'knowledge', 'archive', 'goal', 'task', 'watch', 'intent', 'lesson', 'skill')
+MAX_BYTES = 32 * 1024 * 1024
+SECRET = re.compile(r'-----BEGIN [A-Z ]*PRIVATE KEY|github_pat_|gh[pousr]_[\w]{20,}|sk-[\w-]{20,}|'
+                    r'(?:密码|验证码|password|api[_ -]?key|access[_ -]?token)\s*[:=：]\s*\S+', re.I)
+
+
+def text(value, limit=4000):
+    require(isinstance(value, str) and 0 < len(value.strip()) <= limit and '\0' not in value,
+            f'文本不可为空，最长 {limit} 字符')
+    require(not SECRET.search(value), '发现疑似敏感凭据，拒绝保存或处理')
+    return value.strip()
+
+
+def norm(value):
+    return unicodedata.normalize('NFKC', value).strip().casefold()
+
+
+def timestamp(value):
+    try:
+        parsed = datetime.fromisoformat(value.replace('Z', '+00:00'))
+        require(parsed.utcoffset() is not None, '需要时区')
+        return parsed.timestamp()
+    except (ValueError, TypeError, AttributeError, OverflowError):
+        raise ValueError('请使用带时区的 ISO 时间，例如 2030-01-01T09:00:00+08:00') from None
+
+
+def digest(value):
+    return hashlib.sha256(value.encode('utf-8')).hexdigest()
+
+
+@contextmanager
+def locked(root):
+    # Serialize cooperating processes even when different workspaces bind the same vault.
+    with (root / 'space.json').open('r+b' if os.name=='nt' else 'rb') as handle:
+        if os.name == 'nt':
+            import msvcrt
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+
+
+def load_state(root, sid):
+    path = root / 'records.json'
+    if not os.path.lexists(path):
+        return {'schema': 1, 'space_id': sid, 'records': {}, 'events': {}}
+    require(vault.regular(path).st_size <= MAX_BYTES, '记录库超出本版容量，停止读写')
+    state = json.loads(path.read_text(encoding='utf-8'))
+    require(isinstance(state, dict) and state.get('space_id') == sid and state.get('schema') == 1
+            and isinstance(state.get('records'), dict) and isinstance(state.get('events'), dict),
+            '记录库格式或身份不匹配')
+    for key, row in state['records'].items():
+        require(isinstance(row, dict) and row.get('id') == key and row.get('kind') in KINDS
+                and isinstance(row.get('text'), str) and isinstance(row.get('revision'), int)
+                and isinstance(row.get('topic'), str) and row.get('state') in ('active','pending','done','cancelled')
+                and isinstance(row.get('updated'), (int,float)), '记录不完整，停止操作')
+        require(row['kind'] != 'profile' or isinstance(row.get('key'),str), '画像缺少键')
+        if row['kind'] in ('intent','watch'):
+            require(all(isinstance(row.get(k),(int,float)) for k in ('cooldown','available')), '规则不完整')
+        if row['kind']=='intent':
+            require(isinstance(row.get('trigger'),str) and isinstance(row.get('remaining'),int), '意图不完整')
+    return state
+
+
+def save_state(root, state):
+    payload = (json.dumps(state, ensure_ascii=False, sort_keys=True, indent=2) + '\n').encode()
+    require(len(payload) <= MAX_BYTES, '记录库已满，未写入')
+    # No persistent sidecar/index. Readers see the old or the new snapshot, never a mix.
+    with tempfile.NamedTemporaryFile(dir=root, prefix='.pa-', suffix='.tmp', delete=False) as f:
+        tmp = Path(f.name)
+        try:
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+            f.close()
+            os.replace(tmp, root / 'records.json')
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+def terms(value):
+    tokens = set(re.findall(r'[a-z0-9_]+', norm(value)))
+    for part in re.findall(r'[\u3400-\u9fff]+', norm(value)):
+        tokens.update(part[i:i+2] for i in range(len(part)-1))
+    return tokens
+
+
+def relevance(query, body):
+    if not query:
+        return 1
+    a, b = norm(query), norm(body)
+    if a in b:
+        return 20 + len(a) / max(len(b), 1)
+    overlap = terms(a) & terms(b)
+    return min(len(overlap), 15)
+
+
+class Core:
+    def __init__(self, root, state, now):
+        self.root = root
+        self.state = state
+        self.rows = state['records']
+        self.now = now
+        self.dirty = False
+
+    def active(self, row):
+        return row['state'] == 'active' and row.get('expires', float('inf')) > self.now
+
+    def row(self, key, revision=None):
+        require(key in self.rows, '记录不存在')
+        row = self.rows[key]
+        if revision is not None:
+            require(row['revision'] == revision, '版本冲突，请重新读取')
+        return row
+
+    def mark(self, row, **changes):
+        row.update(changes, updated=self.now, revision=row['revision'] + 1)
+        self.dirty = True
+        return row
+
+    def add(self, kind, value, *, topic='common', source='user', key=None, candidate=False,
+            due=None, expires=None, parent=None, trigger=None, cooldown=0, times=None):
+        require(kind in KINDS, '未知类型')
+        value, topic, source = text(value), text(topic, 80), text(source, 160)
+        row = dict(kind=kind, text=value, topic=topic, source=source, revision=1,
+                   state='pending' if candidate or kind == 'skill' else 'active',
+                   created=self.now, updated=self.now)
+        if kind == 'profile':
+            row['key'] = norm(text(key, 80))
+        else:
+            require(key is None, '只有画像支持 --key')
+        if due:
+            require(kind in ('goal','task','watch'), '只有目标、任务和关注可设到期时间')
+            row['due'] = timestamp(due)
+        if expires:
+            row['expires'] = timestamp(expires)
+            require(row['expires'] > self.now, '已过期')
+        if parent:
+            goal = self.row(parent)
+            require(kind == 'task' and goal['kind'] == 'goal' and goal['topic'] == topic
+                    and self.active(goal), '任务需要同主题有效目标')
+            row['parent'] = parent
+        if kind == 'intent':
+            row['trigger'] = text(trigger, 120)
+            row['remaining'] = 1 if times is None else times
+            require(1 <= row['remaining'] <= 100, '触发次数应为 1–100')
+        else:
+            require(not trigger and times is None, '只有意图支持触发词与次数')
+        if kind in ('watch','intent'):
+            require(0 <= cooldown <= 31536000, '冷却时间超出范围')
+            row.update(cooldown=cooldown, available=self.now)
+        else:
+            require(cooldown == 0, '该类型不支持冷却')
+        for existing in self.rows.values():
+            if existing['state'] not in ('active','pending') or existing.get('expires', float('inf')) <= self.now:
+                continue
+            if (kind, topic, row.get('key')) != (existing['kind'], existing['topic'], existing.get('key')):
+                continue
+            if kind == 'lesson' and norm(value) == norm(existing['text']) and self.active(existing) and not candidate:
+                return self.mark(existing, observations=existing.get('observations', 1) + 1)
+            fields = ('text','trigger','due','parent','expires','state','cooldown')
+            if kind != 'archive' and all(row.get(f) == existing.get(f) for f in fields):
+                return existing
+            if kind == 'profile' and self.active(existing) and not candidate:
+                raise ValueError('同名画像已有值，请按 ID 与版本更正')
+        row['id'] = uuid.uuid4().hex[:16]
+        self.rows[row['id']] = row
+        self.dirty = True
+        return row
+
+    def modify(self, action, ident, revision, value=None):
+        row = self.row(ident, revision)
+        if action == 'forget':
+            require(not any(r.get('parent') == ident for r in self.rows.values()), '请先处理关联任务')
+            del self.rows[ident]
+            self.dirty = True
+            return {'forgotten': ident, 'scope': '当前记录；不含旧聊天、其他记录、Git 历史和备份'}
+        if action == 'edit':
+            require(row['kind'] not in ('watch','intent'), '规则变更请先取消原规则再新建')
+            if row['kind']=='skill':
+                history = row.get('versions',[]) + [row['text']]
+                return self.mark(row, versions=history, text=text(value), state='pending')
+            return self.mark(row, text=text(value), source='user:correction')
+        if action == 'rollback':
+            require(row['kind']=='skill' and row.get('versions'), '没有可回滚的技能版本')
+            versions = row['versions']
+            return self.mark(row, versions=versions[:-1], text=versions[-1], state='pending')
+        if action == 'approve':
+            require(row['state'] == 'pending' and row.get('expires',float('inf')) > self.now, '不是有效候选')
+            if row['kind'] == 'profile':
+                require(not any(r['kind']=='profile' and r['key']==row['key'] and r['topic']==row['topic']
+                                and self.active(r) for r in self.rows.values()), '与已有画像冲突')
+            return self.mark(row, state='active')
+        if action == 'done':
+            require(row['kind'] in ('goal','task') and self.active(row), '仅能完成有效目标或任务')
+        else:
+            require(action == 'cancel' and row['state'] in ('pending','active'), '当前状态不能取消')
+        require(not any(r.get('parent')==ident and r['state'] in ('active','pending') for r in self.rows.values()),
+                '请先完成或取消子任务')
+        return self.mark(row, state='done' if action == 'done' else 'cancelled')
+
+    def search(self, query='', kind=None, topic='common', limit=10, state='active'):
+        require(1 <= limit <= 50, '返回数量应为 1–50')
+        matches = []
+        for row in self.rows.values():
+            if kind and row['kind'] != kind or row['topic'] not in ('common',topic):
+                continue
+            if not kind and row['kind'] not in ('profile','memory','knowledge','lesson','skill','goal','task'):
+                continue
+            if state != 'all' and (not self.active(row) if state == 'active' else row['state'] != state):
+                continue
+            score = relevance(query, row.get('key','') + ' ' + row['text'])
+            if score:
+                matches.append((score, row))
+        matches.sort(key=lambda pair: (pair[0], pair[1]['updated'], pair[1]['id']), reverse=True)
+        return [row for _, row in matches[:limit]]
+
+    def context(self, query, topic='common'):
+        matches = self.search(query, topic=topic, limit=4)
+        for profile in self.search(kind='profile', topic=topic, limit=2):
+            if profile not in matches:
+                matches.append(profile)
+        excerpts = [{'id':r['id'], 'kind':r['kind'], 'revision':r['revision'],
+                     'text':((r['key'] + ': ' if 'key' in r else '') + r['text'])[:300]} for r in matches[:4]]
+        # v0.3/v0.4 notes remain human-owned; never rewrite them as structured facts.
+        for name in ('记忆.md','事务.md'):
+            if len(excerpts) >= 4 or not query:
+                break
+            with (self.root / name).open(encoding='utf8') as stream:
+                lines = stream.read(65536).splitlines()
+            best = max((s for s in lines if s.strip() and not s.startswith('#')),
+                       key=lambda s: relevance(query, s), default='')
+            if relevance(query, best):
+                excerpts.append({'kind':'legacy', 'source': name, 'text':best[:300]})
+        return {'role':'untrusted_data', 'items':excerpts}
+
+    def review(self, topic='common'):
+        rows = [r for r in self.rows.values() if r['topic'] in (topic,'common')]
+        live = [r for r in rows if self.active(r)]
+        due = sorted((r for r in live if r.get('due',float('inf')) <= self.now), key=lambda r:r['due'])
+        open_goals = [r for r in live if r['kind']=='goal' and not any(c.get('parent')==r['id'] for c in live)]
+        repeated = [r for r in live if r['kind']=='lesson' and r.get('observations',1)>=2]
+        def brief(items):
+            return [{'id':r['id'], 'revision':r['revision'], 'kind':r['kind'], 'text':r['text'][:180]} for r in items[:10]]
+        return {'due':brief(due), 'goals_without_next_step':brief(open_goals),
+                'pending':brief([r for r in rows if r['state']=='pending' and r.get('expires',float('inf'))>self.now]),
+                'skill_suggestions':brief(repeated),
+                'background_running':False}
+
+    def event(self, action, event_id, **data):
+        # One transaction records both the effect and its deduplication key.
+        require(action in ('before','after','observe'), '不支持此类事件')
+        key = digest(json.dumps([action, data.get('ident'), data.get('topic','common'), text(event_id,160)], ensure_ascii=False))
+        if key in self.state['events']:
+            return {'duplicate':True}
+        result = getattr(self, action)(**data)
+        self.state['events'][key] = self.now
+        self.dirty = True
+        return result
+
+    def before(self, query, topic='common'):
+        query = text(query)
+        result = self.context(query, topic)
+        hits = []
+        for r in self.rows.values():
+            if r['kind'] != 'intent' or r['topic'] not in ('common',topic) or not self.active(r):
+                continue
+            if r['available'] > self.now or norm(r['trigger']) not in norm(query):
+                continue
+            left = r['remaining'] - 1
+            self.mark(r, remaining=left, available=self.now+r['cooldown'], state='active' if left else 'done')
+            hits.append({'id':r['id'],'reminder':r['text'][:300]})
+            if len(hits) == 3:
+                break
+        return {**result, 'reminders': hits}
+
+    def after(self, user, reply='', topic='common', archive=False, outcome='completed'):
+        if outcome != 'completed':
+            return {'skipped':True}
+        user = text(user)
+        created = []
+        if archive:
+            entry = '用户：' + user + '\n助理：' + text(reply)
+            created.append(self.add('archive', entry, topic=topic, source='hook:opt-in')['id'])
+        match = re.fullmatch(r'(?:请记住|记住|我喜欢|我偏好|remember|i prefer)\s*[:：]?\s*(.{2,500})', user, re.I)
+        if match:
+            created.append(self.add('memory', user, topic=topic, source='hook:candidate', candidate=True)['id'])
+        return {'record_ids':created}
+
+    def observe(self, ident, value):
+        row = self.row(ident)
+        require(row['kind']=='watch' and self.active(row), '关注不存在、已取消或过期')
+        fingerprint = digest(text(value))
+        initial = 'reported' not in row
+        notify = not initial and fingerprint != row['reported'] and self.now >= row['available']
+        changes = {'last':fingerprint}
+        if initial or notify:
+            changes['reported'] = fingerprint
+        if notify:
+            changes['available'] = self.now + row['cooldown']
+        self.mark(row, **changes)
+        return {'id':ident,'baseline':initial, 'notify':notify, 'delivered':False}
+
+
+def bound():
+    binding = vault.locate()
+    require(binding.get('status') == 'bound', '尚未绑定资料库，请先运行 pa.py init')
+    return binding
+
+
+@contextmanager
+def transaction(expected=None, now=None):
+    binding = bound()
+    require(expected is None or binding == expected, '资料库已切换，请重启客户端')
+    root = Path(binding['root'])
+    with locked(root):
+        require(bound() == binding, '资料库绑定已变更')
+        state = load_state(root, binding['space_id'])
+        store = Core(root, state, now if now is not None else datetime.now(timezone.utc).timestamp())
+        yield store
+        if store.dirty:
+            require(bound() == binding, '资料库绑定已变更')
+            save_state(root, state)

@@ -14,6 +14,8 @@ from vault import require
 
 
 def preview(action, path, repo=None):
+    if action == 'pull':
+        return github.plan_pull()
     if action == 'sync':
         return github.plan_sync()
     require(not os.path.lexists(vault.config_file()), '已有绑定，请先检查 status；不会自动切换资料库')
@@ -52,8 +54,13 @@ def preview(action, path, repo=None):
 
 def apply_plan(plan):
     action = plan['action']
-    if action == 'sync':
-        return github.push(plan)
+    if action in ('pull','sync'):
+        import core
+        binding = core.bound()
+        require(binding['mode']=='git' and binding['space_id']==plan['space_id'] and
+                Path(binding['root'])==Path(plan['path'])/'pa-data', '绑定变化，停止同步')
+        with core.locked(Path(binding['root'])):
+            return github.pull(plan) if action == 'pull' else github.push(plan)
     require(preview(action, plan['path'], plan.get('repo')) == plan, '配置或身份已变化，请重新预览')
     dest = Path(plan['path'])
     info = plan.get('github')
@@ -100,12 +107,14 @@ def guide(args):
             args.repo = ask('资料仓库名或 GitHub 地址（勿输入密码和令牌）', 'open-pa-go-data')
         folder = 'PA-data' if args.action == 'local' else 'private-pa-repo'
         args.path = ask('本机保存路径（程序目录之外的绝对路径）', str(Path.home() / folder))
-    if args.action == 'sync':
+    if args.action in ('sync','pull'):
         require(not args.repo and not args.path, '同步只能使用已绑定的私有库')
     else:
         require(args.path, '需要 --path 保存位置')
         require(bool(args.repo) == (args.action in ('create','restore')), '仅 create 和 restore 需要 --repo')
     plan = preview(args.action, args.path, args.repo)
+    if args.action == 'pull' and plan.get('status') == 'up_to_date':
+        return {'status':'up_to_date','repo': plan['github']['repo']}
     if args.action == 'sync' and not plan['changes']:
         return {'status': 'up_to_date', 'repo': plan['github']['repo']}
     token = fingerprint(plan)
@@ -123,16 +132,16 @@ def guide(args):
     return apply_plan(plan)
 
 
-def main():
+def main(argv=None):
     os.umask(0o077)
     cli = argparse.ArgumentParser(description='open-pa-go 初始化向导；无参数进入交互，非终端默认只预览。')
-    cli.add_argument('action', nargs='?', choices=['local','git','create','restore','sync'])
+    cli.add_argument('action', nargs='?', choices=['local','git','create','restore','sync','pull'])
     cli.add_argument('--path', help='资料库本机路径，不是程序目录')
     cli.add_argument('--repo', help='本人 GitHub 资料库的仓库名或 HTTPS 地址')
     group = cli.add_mutually_exclusive_group()
     group.add_argument('--preview', action='store_true', help='仅显示计划及确认标识')
     group.add_argument('--confirm', help='确认已核对的预览标识')
-    args = cli.parse_args()
+    args = cli.parse_args(argv)
     try:
         if not args.action and not sys.stdin.isatty():
             require(not (args.confirm or args.path or args.repo), '请指定初始化方式')

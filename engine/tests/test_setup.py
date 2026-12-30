@@ -152,6 +152,23 @@ class SetupTests(unittest.TestCase):
         self.assertFalse((self.target/'pa-data').exists())
         self.assertEqual(vault.locate()['status'],'unbound')
 
+    def test_structured_records_sync_and_pull(self):
+        import core
+        self.create()
+        with core.transaction() as store:
+            store.add('memory','synthetic first device')
+        setup.apply_plan(setup.preview('sync',None))
+        with patch.object(vault,'WORKSPACE',self.home/'other-app'):
+            setup.apply_plan(setup.preview('restore',self.home/'other-data','notes'))
+            with core.transaction() as store:
+                self.assertEqual(len(store.search('synthetic')),1)
+                store.add('memory','synthetic second device')
+            setup.apply_plan(setup.preview('sync',None))
+        received=setup.apply_plan(setup.preview('pull',None))
+        self.assertEqual(received['status'],'pulled')
+        with core.transaction() as store:
+            self.assertEqual(len(store.search('synthetic')),2)
+
     def test_public_or_replaced(self):
         self.create()
         plan = gh.plan_sync()
