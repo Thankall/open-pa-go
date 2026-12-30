@@ -8,6 +8,7 @@ from pathlib import Path
 import continuity
 import core
 import planning
+import proactive
 import recall
 import vault
 from vault import require
@@ -115,6 +116,8 @@ def parser(selected=None):
     p.add_argument('--remove', action='store_true')
     scoped(subs.add_parser('review',help='检查到期、目标、候选和重复经验'))
     scoped(subs.add_parser('agenda',help='列出可推进任务、阻塞、承诺与回访'))
+    scoped(subs.add_parser('inbox',help='查看本主题到期与变化的投递状态；不会发送'))
+    subs.add_parser('receipts',help='核对本空间结果不明或未送达的回执；不重试')
     p = subs.add_parser('track',help='按版本调整事务进度与依赖，不设置宿主定时器')
     p.add_argument('ident')
     p.add_argument('--revision', type=int, required=True)
@@ -262,6 +265,10 @@ def execute(cmd, **args):
             return store.review(**args)
         if cmd == 'agenda':
             return planning.agenda(store, **args)
+        if cmd == 'inbox':
+            return proactive.inbox(store, **args)
+        if cmd == 'receipts':
+            return proactive.unresolved(store)
         if cmd == 'track':
             return planning.update(store, **args)
         if cmd in core.KINDS:

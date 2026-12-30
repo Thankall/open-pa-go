@@ -14,6 +14,7 @@ import uuid
 
 import continuity
 import planning
+import proactive
 import recall
 from recall import norm, terms
 import vault
@@ -99,6 +100,7 @@ def load_state(root, sid):
     continuity.validate(state)
     recall.validate(state)
     planning.validate(state)
+    proactive.validate(state)
     return state
 
 
@@ -106,6 +108,7 @@ def save_state(root, state):
     continuity.validate(state)
     recall.validate(state)
     planning.validate(state)
+    proactive.validate(state)
     payload = (json.dumps(state, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + '\n').encode()
     require(len(payload) <= MAX_BYTES, '记录库已满，未写入')
     # No persistent sidecar/index. Readers see the old or the new snapshot, never a mix.
@@ -345,7 +348,7 @@ class Core:
         for r in self.rows.values():
             if r['kind'] != 'intent' or r['topic'] not in ('common',topic) or not self.active(r):
                 continue
-            if r['available'] > self.now or norm(r['trigger']) not in norm(query):
+            if r['available'] > self.now or not proactive.intent_match(r['trigger'], query):
                 continue
             left = r['remaining'] - 1
             self.mark(r, remaining=left, available=self.now+r['cooldown'], state='active' if left else 'done')
@@ -381,7 +384,9 @@ class Core:
             changes['reported'] = fingerprint
         if notify:
             changes['available'] = self.now + row['cooldown']
-        self.mark(row, **changes)
+            changes['change'] = row.get('change',0) + 1
+        if initial or notify or row.get('last') != fingerprint:
+            self.mark(row, **changes)
         return {'id':ident,'baseline':initial, 'notify':notify, 'delivered':False}
 
 
