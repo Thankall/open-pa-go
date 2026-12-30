@@ -12,6 +12,9 @@
 !/engine/private_github.py
 !/engine/core.py
 !/engine/continuity.py
+!/engine/dsh/
+/engine/dsh/*
+!/engine/dsh/bridge.mjs
 !/engine/adapters.py
 !/engine/mcp_stdio.py
 !/engine/portable.py
@@ -19,12 +22,14 @@
 !/engine/lab/
 /engine/lab/*
 !/engine/lab/verify.py
+!/engine/lab/dsh.mjs
 !/engine/tests/
 /engine/tests/*
 !/engine/tests/test_vault.py
 !/engine/tests/test_setup.py
 !/engine/tests/test_core.py
 !/engine/tests/test_continuity.py
+!/engine/tests/test_dsh.py
 !/engine/tests/test_commands.py
 !/engine/tests/test_mcp.py
 !/engine/tests/test_portable.py
@@ -39,3 +44,4 @@
 !/engine/docs/05-初始化与同步.md
 !/engine/docs/06-跨宿主使用.md
 !/engine/docs/07-身份与连续性.md
+!/engine/docs/08-DSH宿主.md

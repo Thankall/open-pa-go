@@ -8,6 +8,7 @@ from pathlib import Path
 import continuity
 import core
 import setup_pa
+import vault
 from vault import require
 
 
@@ -129,6 +130,7 @@ def parser():
     hook = subs.add_parser('hook',help='从 stdin 读取真人消息事件 JSON')
     hook.add_argument('phase',choices=['before','after'])
     hook.add_argument('--archive',action='store_true',help='仅已获授权的 after 保存可见消息')
+    subs.add_parser('bridge', help='从 stdin 读取已核验私有宿主的生命周期事件')
     return cli
 
 
@@ -145,7 +147,38 @@ def hook_input(phase, archive):
     return dict(common,user=obj['user'],reply=obj.get('reply',''),outcome=obj['outcome'],archive=archive)
 
 
+def bridge():
+    """Pinned, bounded transport for trusted local embeddings, not an authorization API."""
+    raw = sys.stdin.buffer.read(65537)
+    require(len(raw) <= 65536, '事件过大')
+    obj = json.loads(raw)
+    require(isinstance(obj, dict) and obj.get('private') is True and obj.get('source') == 'human'
+            and obj.get('phase') in ('resume', 'before', 'after'), '拒绝未核验事件')
+    config = vault.load(vault.config_file())
+    require(config['space_id'] == obj.get('space') and config['workspace'] == str(vault.WORKSPACE),
+            '宿主绑定已变更')
+    binding = core.bound()
+    require(binding['space_id'] == obj['space'], '宿主资料库已变更')
+    topic = core.text(obj.get('topic', 'common'), 80)
+    with core.transaction(expected=binding) as store:
+        if obj['phase'] == 'resume':
+            return {'continuity': continuity.resume(store, topic)}
+        event = core.text(obj['event'], 160)
+        if obj['phase'] == 'before':
+            result = store.event('before', event, query=obj['user'], topic=topic)
+            if result.get('duplicate'):
+                result['continuity'] = continuity.resume(store, topic, exclude_event=event)
+            return result
+        require(obj['outcome'] in ('completed', 'interrupted'), '无效回合结果')
+        result = store.event('after', event, user=obj['user'], topic=topic, outcome=obj['outcome'])
+        if obj['outcome'] == 'completed' and not result.get('duplicate'):
+            result['review_counts'] = {k:len(v) for k,v in store.review(topic).items() if isinstance(v, list)}
+        return result
+
+
 def execute(cmd, **args):
+    if cmd == 'bridge':
+        return bridge()
     if cmd in ('doctor','install','uninstall'):
         import adapters
         return getattr(adapters,cmd)(**args)

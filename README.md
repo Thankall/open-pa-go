@@ -49,6 +49,8 @@ GitHub 模式先用 `gh auth login --hostname github.com --web --git-protocol ht
 
 其他能执行本地进程的宿主（包括自建 Agent）直接使用 CLI；能启动 MCP stdio 服务的宿主使用 `mcp`。没有工具权限的聊天模型不能自行安装。规则生成不是客户端认证，也不代表自动接管会话、定时器或消息通道。
 
+自建 DSH 宿主可使用[生命周期桥和离线压缩验收](engine/docs/08-DSH宿主.md)。它使用真实 AgentLoop 与压缩服务，需要宿主能核验私有会话；不是已启用的手机全局插件，也不把工作目录当作用户身份。
+
 ```sh
 # 绑定后，在个人私有工作区体验
 python3 -I -B pa.py memory add '示例：回答先给结论'
