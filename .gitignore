@@ -1,0 +1,20 @@
+# Default-deny for *new* files. This does not remove already tracked history.
+/*
+!/.gitignore
+!/README.md
+!/AGENTS.local.md
+!/engine/
+/engine/*
+!/engine/vault.py
+!/engine/lab/
+/engine/lab/*
+!/engine/lab/verify.py
+!/engine/tests/
+/engine/tests/*
+!/engine/tests/test_vault.py
+!/engine/docs/
+/engine/docs/*
+!/engine/docs/01-架构设计.md
+!/engine/docs/02-源码核查.md
+!/engine/docs/03-验收清单.md
+!/engine/docs/04-外置资料库.md
