@@ -75,7 +75,7 @@ def mcp_call(specs, binding, name, args):
 
 def parser(selected=None):
     cli = argparse.ArgumentParser(prog='pa', description='open-pa-go · 本地个人助理内核')
-    cli.add_argument('--version',action='version',version='open-pa-go 0.7.0')
+    cli.add_argument('--version',action='version',version='open-pa-go 0.8.0')
     subs = cli.add_subparsers(dest='cmd', required=True)
     for name,hint in [('init','初始化/绑定外置库'),('sync','预览或保存到私有 GitHub 库'),
                       ('pull','预览或快进更新'),('doctor','查看宿主环境与可用能力')]:
@@ -84,6 +84,8 @@ def parser(selected=None):
         p = subs.add_parser(cmd,help='工作区适配：默认只预览')
         p.add_argument('host')
         p.add_argument('--apply', action='store_true')
+    subs.add_parser('connect',help='识别宿主线索，预览私有客户端接入配置，不修改配置').add_argument(
+        'host',nargs='?',default='auto')
     subs.add_parser('mcp',help='stdio MCP；默认只读').add_argument('--allow-proposals',action='store_true')
     for cmd in ('backup','restore'):
         p = subs.add_parser(cmd,help='复制到全新私有目录，不打包、不改绑定')
@@ -262,7 +264,7 @@ def bridge(stream=False):
 def execute(cmd, **args):
     if cmd == 'bridge':
         return bridge(**args)
-    if cmd in ('doctor','install','uninstall'):
+    if cmd in ('doctor','install','uninstall','connect'):
         import adapters
         return getattr(adapters,cmd)(**args)
     if cmd == 'mcp':

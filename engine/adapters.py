@@ -1,5 +1,6 @@
-"""Workspace-only adapters. No host discovery by inference or global registration."""
+"""Workspace-only adapters. Host hints are not identity, capability or consent."""
 from contextlib import contextmanager
+import json
 import os
 from pathlib import Path
 import shutil
@@ -22,7 +23,72 @@ _RULES = {
 HOSTS = (*_RULES, 'mcp')
 _ALIASES = {'agent': 'generic', 'agents': 'generic', 'claude-code': 'claude',
             'openclaw': 'skill', 'hermes': 'skill',
+            'opencode-v1': 'opencode', 'opencode-v2': 'opencode',
             'gemini-cli': 'gemini', 'dsh-go': 'dsh'}
+
+_CLIENTS = {
+    'dsh': ('dsh', ('DSH_INSTALL_DIR',)),
+    'claude': ('claude', ('CLAUDECODE', 'CLAUDE_CODE_ENTRYPOINT')),
+    'codex': ('codex', ('CODEX_THREAD_ID', 'CODEX_CI')),
+    'opencode': ('opencode', ('OPENCODE',)),
+    'cursor': ('cursor-agent', ('CURSOR_AGENT', 'CURSOR_TRACE_ID')),
+    'gemini': ('gemini', ('GEMINI_CLI',)),
+    'openclaw': ('openclaw', ('OPENCLAW_WORKSPACE',)),
+    'hermes': ('hermes', ('HERMES_SESSION_ID',)),
+}
+
+
+def discover():
+    """Only test marker presence and command availability. Never execute discovered programs."""
+    return {'hints':[name for name,(_,markers) in _CLIENTS.items() if any(os.environ.get(k) for k in markers)],
+            'on_path':[name for name,(exe,_) in _CLIENTS.items() if shutil.which(exe)],
+            'verified':False, 'private_session':'unknown', 'automatic_hooks':False}
+
+
+def connect(host='auto'):
+    """Generate one local preview, never apply a profile or launch a server."""
+    detection = discover()
+    selected = host.strip().lower().replace(' ', '-').replace('_', '-')
+    if selected == 'auto':
+        if len(detection['hints']) != 1:
+            return {'status':'choose', 'changed':False, 'detection':detection, 'choices':list(_CLIENTS),
+                    'fallback':'cli', 'note':'无唯一宿主线索。请明确选择客户端；未启动任何服务。'}
+        selected = detection['hints'][0]
+    client = selected if selected in _CLIENTS else _host(selected)
+    rules = _host(client)
+    result = {'status':'preview', 'client':client, 'detection':detection,'changed':False,
+              'rules':_RULES.get(rules), 'fallback':'cli', 'access':'read-only',
+              'note':'仅供隔离的私有环境手工核对。配置含本机路径；不上传，不在共享或全局会话启用。'}
+    root = _root()
+    vault.require(_state(root,'pa.py')=='present', '缺少安全的程序入口')
+    if rules in ('generic','skill'):
+        return {**result,'access':'manual','format':'workspace-rule','preview':_snippet(rules)}
+    python = str(Path(sys.executable).resolve(strict=True))
+    entry = str(root/'pa.py')
+    # Client interpolation varies. Refuse template-like paths rather than silently
+    # redirect execution through host credentials, environment or included files.
+    vault.require(not any(c in python+entry for c in ('\r','\n','$','{env:', '{file:')), '路径含客户端替换标记')
+    server = {'command':python,'args':['-I','-B',entry,'mcp']}
+    name = 'open-pa-go'
+    if client == 'codex':
+        quote = lambda s: json.dumps(s, ensure_ascii=False)
+        args = ', '.join(quote(v) for v in server['args'])
+        doc = f'[mcp_servers.{name}]\ncommand = {quote(python)}\nargs = [{args}]\n'
+        return {**result,'format':'toml','preview':doc}
+    if client == 'opencode':
+        local = {'type':'local','command':[python,*server['args']]}
+        if selected == 'opencode-v1':
+            result['client'] = selected
+            doc = {'mcp':{name:local}}
+        else:
+            result['client'] = 'opencode-v2'
+            doc = {'mcp':{'servers':{name:{**local,'protocol':'legacy','pool':False}}}}
+    elif client == 'dsh':
+        doc = {'serverName':name, 'transport':'stdio',**server,'cwd':str(root),
+               'failOnStartupError':True,'reconnect':{'enabled':False}}
+    else:
+        doc = {'mcpServers':{name:server}}
+    return {**result,'format':'json','preview':doc}
 
 
 def _host(value):
@@ -73,9 +139,10 @@ def doctor() -> dict:
         'status': 'ok' if version_ok and cli == 'present' and tools['python3'] else 'check',
         'python': '.'.join(map(str, sys.version_info[:3])), 'python_supported': version_ok,
         'tools': tools, 'cli': cli, 'binding_file': binding,
+        'detection':discover(),
         'rule_files': {name: _state(root, name) for name in dict.fromkeys(_RULES.values())},
         'adapters': list(HOSTS), 'safe_rule_write': _can_write_safely(),
-        'note': '仅检查版本、命令和文件元数据。未验证宿主加载、私有会话、资料可读性、GitHub 授权、MCP 或后台能力。',
+        'note': '仅检查版本、命令、环境标记存在性和文件元数据。未验证宿主加载、私有会话、资料可读性、GitHub 授权、MCP 或后台能力。',
     }
 
 

@@ -27,6 +27,7 @@
 /engine/lab/*
 !/engine/lab/verify.py
 !/engine/lab/dsh.mjs
+!/engine/lab/mcp_client.mjs
 !/engine/lab/recall_bench.py
 !/engine/tests/
 /engine/tests/*
@@ -41,6 +42,7 @@
 !/engine/tests/test_dsh.py
 !/engine/tests/test_commands.py
 !/engine/tests/test_mcp.py
+!/engine/tests/test_clients.py
 !/engine/tests/test_portable.py
 !/engine/tests/test_adapters.py
 !/engine/tests/test_pull.py
@@ -58,3 +60,4 @@
 !/engine/docs/10-长期事务.md
 !/engine/docs/11-主动服务.md
 !/engine/docs/12-经验与技能.md
+!/engine/docs/13-客户端接入.md
