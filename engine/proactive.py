@@ -112,7 +112,7 @@ class Policy:
             return 'budget'
 
 
-def next_wake(store, policy, authorized_ids):
+def next_wake(store, policy, authorized_ids, *, cause=None):
     """An advisory UTC timestamp, not a timer. Never invent polling for a watch."""
     previous = sorted(r['at'] for r in store.state.get('receipts',{}).values() if r['status'] != 'revoked')
     earliest = store.now
@@ -124,7 +124,8 @@ def next_wake(store, policy, authorized_ids):
         return None
     best, quiet_until = policy.expires, earliest
     pending = (item for item in offers(store, policy.topic,future=True)
-               if item['id'] in authorized_ids and item['status']=='pending' and item['priority'] >= policy.minimum)
+               if item['id'] in authorized_ids and item['status']=='pending' and item['priority'] >= policy.minimum
+               and (cause is None or item['cause'] == cause))
     def when(item):
         return max(earliest,item['occurrence']) if item['cause'] != 'changed' else earliest
     for item in sorted(pending,key=when):
@@ -142,6 +143,78 @@ def next_wake(store, policy, authorized_ids):
         if at < store.row(item['id']).get('expires',math.inf):
             best = min(best,at)
     return best if best < policy.expires else None
+
+
+@dataclass(frozen=True)
+class Wake:
+    """Host-local plan; never persisted as permission in the portable vault."""
+    at_ms: int
+    key: str
+    ident: str
+    revision: int
+    cause: str
+    topic: str
+
+
+def plan_wake(store, policy, ident, cause):
+    """Scope one advisory wake to the authorized occurrence, not every cause of a task."""
+    require(cause in ('changed','due','follow_up'), '需要指定单项触发原因')
+    at = next_wake(store,policy,{ident},cause=cause)
+    if at is None:
+        return None
+    at_ms = math.ceil(at*1000)
+    if at_ms/1000 >= min(policy.expires,store.row(ident).get('expires',math.inf)):
+        return None
+    item = next(i for i in offers(store,policy.topic,future=True) if i['id']==ident and i['cause']==cause)
+    return Wake(at_ms,item['key'],ident,item['revision'],cause,policy.topic)
+
+
+def dispatch_receipt(binding, plan, ticket, receipt, policy, authorize, send, *, now=None):
+    """Join inspectWake's observation to an independently trusted local registration.
+
+    No reads or reservations until the host checks the full registration and
+    observed message. A matching JSON document is never sufficient on its own.
+    """
+    at = time.time() if now is None else now
+    if not isinstance(ticket,dict) or not isinstance(receipt,dict) or not isinstance(plan,Wake):
+        return {'status':'unconfirmed'}
+    ticket, receipt = ticket.copy(), receipt.copy()
+    delivered = receipt.get('deliveredMs')
+    if (receipt.get('status') != 'inbox' or receipt.get('retry') is not False
+            or not all(isinstance(ticket.get(k),str) and ticket[k].strip() for k in ('id','sessionId','createdAt'))
+            or any(ticket[k] != receipt.get(k) for k in ('id','sessionId'))
+            or not isinstance(receipt.get('messageId'),str) or not receipt['messageId'].strip()
+            or type(ticket.get('atMs')) is not int or type(receipt.get('atMs')) is not int
+            or ticket['atMs'] != plan.at_ms or receipt['atMs'] != plan.at_ms
+            or type(delivered) is not int or not plan.at_ms <= delivered <= at*1000):
+        return {'status':'unconfirmed'}
+    return dispatch_wake(binding,plan,policy,lambda p:authorize(p,ticket.copy(),receipt.copy()),send,now=now)
+
+
+def dispatch_wake(binding, plan, policy, authorize, send, *, now=None):
+    """Trusted embedding only, after it checked the exact scheduler ticket + receipt.
+
+    The live callback must also bind that ticket to this plan, vault and channel.
+    An overdue tick is not a waiver of quiet hours, revision checks or revocation.
+    """
+    from core import transaction
+    def permitted():
+        try:
+            return authorize(plan) is True
+        except Exception:
+            return False
+    if not permitted():
+        return {'status':'denied'}
+    at = time.time() if now is None else now
+    if plan.topic != policy.topic or at >= policy.expires or at * 1000 < plan.at_ms:
+        return {'status':'ineligible'}
+    require(isinstance(binding,dict) and binding.get('status') == 'bound', '缺少已核验绑定')
+    with transaction(expected=binding, now=now) as store:
+        item = next((i for i in offers(store,plan.topic) if i['key']==plan.key and i['id']==plan.ident
+                     and i['cause']==plan.cause and i['revision']==plan.revision), None)
+    if not item:
+        return {'status':'stale'}
+    return dispatch(binding,item,policy,lambda _:permitted(),send,now=now)
 
 
 def settle(store, key, status):

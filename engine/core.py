@@ -163,7 +163,7 @@ class Core:
         if 'text' in changes:
             self.index = None
         if 'text' in changes or changes.get('state') in ('cancelled', 'done'):
-            continuity.invalidate(self, row)
+            continuity.invalidate(self, row, retire=changes.get('state') in ('cancelled','done'))
         row.update(changes, updated=self.now, revision=row['revision'] + 1)
         self.dirty = True
         return row
@@ -242,7 +242,7 @@ class Core:
             require(not any(r.get('parent') == ident for r in self.rows.values()), '请先处理关联任务')
             require(not any(ident in r.get('plan',{}).get('depends',[]) for r in self.rows.values()),
                     '请先处理依赖该记录的任务')
-            continuity.invalidate(self, row)
+            continuity.invalidate(self, row, retire=True)
             recall.suppress(self, row)
             recall.detach(self, ident)
             self.index = None
@@ -364,8 +364,8 @@ class Core:
                 break
         return {**result, 'reminders': hits}
 
-    def after(self, user, reply='', topic='common', archive=False, outcome='completed', evidence=None):
-        if outcome != 'completed':
+    def after(self, user, reply='', topic='common', archive=False, outcome='completed', evidence=None, learn=True):
+        if outcome != 'completed' or learn is not True:
             return {'skipped':True}
         user = text(user)
         created = []

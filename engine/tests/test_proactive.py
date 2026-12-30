@@ -60,6 +60,18 @@ class ProtocolTests(unittest.TestCase):
             self.assertFalse(proactive.intent_match('art','start work'))
             self.assertTrue(proactive.intent_match('art','study ART'))
 
+    def test_cancelled_expired_and_notes_never_consume_an_intent(self):
+        with core.transaction(now=self.now) as db:
+            expired = db.add('intent','到期提醒',trigger='备份',expires='2030-02-05T12:00:01Z')
+            cancelled = db.add('intent','核对附件',trigger='备份')
+            db.add('memory','备份资料')
+            self.assertEqual(db.context('备份')['items'][0]['text'],'备份资料')
+            self.assertIsNone(proactive.next_wake(db,self.policy,{expired['id'],cancelled['id']}))
+            db.modify('cancel',cancelled['id'],1)
+            db.now += 2
+            self.assertFalse(db.event('before','new',query='备份')['reminders'])
+            self.assertEqual((expired['remaining'],cancelled['remaining']),(1,1))
+
     def test_no_duplicate_under_concurrent_ticks_then_confirm(self):
         item = self.changed()
         with ThreadPoolExecutor(max_workers=4) as pool:

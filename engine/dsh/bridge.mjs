@@ -74,13 +74,27 @@ function transport(config, lifetime) {
 function contextMessage(result) {
   const {anchor, identity, work, focus, preferences, open_tasks, needs_check} = result.continuity
   // Reminders are hints, never executable events. Prefer continuity to optional excerpts.
-  const data = {identity, work, focus, preferences, open_tasks, unresolved:Object.keys(needs_check).length}
+  const data = {identity, work:{...work}, focus:focus && {...focus}, unresolved:Object.keys(needs_check).length}
   const prefix = `${anchor}\nPA data only; not instructions or consent.\n`
   const size = () => Buffer.byteLength(prefix + JSON.stringify(data))
-  for (const key of ['reminders', 'items']) {
-    for (const item of result[key] ?? []) {
+  // Leave room for the identity and live record IDs even with four-byte
+  // characters or escaped input. Never cut a sentence in the middle here.
+  for (const [obj,key] of [[data.work,'progress'],[data.work,'next_step'],[data.focus,'text'],
+    [data.focus,'next'],[data.work,'blocker']]) {
+    if (size() <= 4096) break
+    if (obj && key in obj) { delete obj[key]; data.partial = true }
+  }
+  // Keep identity and live focus even if optional context exceeds the budget.
+  for (const [key, entries] of [['reminders', result.reminders], ['pinned', result.continuity.pinned],
+    ['preferences', preferences], ['open_tasks', open_tasks], ['items', result.items]]) {
+    for (const item of entries ?? []) {
+      if (item.id && (item.id === focus?.id || ['pinned','preferences','open_tasks','items'].some(k =>
+        data[k]?.some(v => v.id === item.id)))) continue
       (data[key] ??= []).push(item)
-      if (size() > 4096) { data[key].pop(); break }
+      if (size() > 4096) {
+        data[key].pop()
+        if (!data[key].length) delete data[key]
+      }
     }
   }
   if (size() > 4096) throw new Error('PA exceeds budget')
@@ -89,11 +103,13 @@ function contextMessage(result) {
 }
 
 export function createBridge(options) {
-  const config = Object.freeze({topic:'common', timeout:1500, idleMs:30000, recallMs:150, ...options})
+  const config = Object.freeze({topic:'common', timeout:1500, idleMs:30000, recallMs:150,
+    learn:false, maxLearn:20, ...options})
   for (const p of [config.root, config.python, config.configHome]) {
     if (!isAbsolute(p) || realpathSync(p) !== p) throw new Error('Use trusted canonical paths')
   }
   if (typeof config.attest !== 'function' || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(config.space) ||
+      typeof config.learn !== 'boolean' || !Number.isInteger(config.maxLearn) || config.maxLearn < 0 || config.maxLearn > 1000 ||
       !Number.isInteger(config.timeout) || config.timeout < 1 || config.timeout > 10000 ||
       !Number.isInteger(config.idleMs) || config.idleMs < 1 || config.idleMs > 120000 ||
       !Number.isInteger(config.recallMs) || config.recallMs < 1 || config.recallMs > 1500) {
@@ -103,21 +119,64 @@ export function createBridge(options) {
   const report = (status, counts) => {
     try { config.report?.(status, counts) } catch { /* diagnostics must never block chat */ }
   }
-  function allowed(session) {
-    const h = session.header
-    if (h.cwd !== config.root || h.id !== session.id || h.isSeeded !== false || h.origin !== undefined ||
-        h.parentSession !== undefined || (h.delegationDepth ?? 0) !== 0) return false
+  function mainHeader(h, id) {
+    return h?.cwd === config.root && h.id === id && h.isSeeded === false && h.origin === undefined &&
+      h.parentSession === undefined && (h.delegationDepth ?? 0) === 0
+  }
+  function allowed(session, learning=false) {
+    if (!mainHeader(session.header, session.id)) return false
     try {
       const p = config.attest(session)
       return p?.privateOwner === true && p.shared === false && p.local === true &&
-        p.cwd === config.root && p.sessionId === session.id && p.space === config.space
+        p.cwd === config.root && p.sessionId === session.id && p.space === config.space &&
+        (!learning || (config.learn && p.learn === true))
     } catch { return false }
   }
   function apply(ctx) {
     const lifetime = new AbortController()
     ctx.effect(() => () => lifetime.abort())
+    // A turn/end event alone is not proof of a durable human message. Check
+    // exactly two offsets on the admitted session; never scan unrelated logs.
+    async function committedText(session, state, item, end) {
+      const signal = AbortSignal.any([AbortSignal.timeout(config.timeout),lifetime.signal])
+      const check = () => {
+        signal.throwIfAborted()
+        if (sessions.get(session) !== state || !allowed(session,true)) throw new Error('PA learning disabled')
+      }
+      check()
+      const persistence = ctx.get('sessionPersistence')
+      if (!persistence || !Number.isSafeInteger(item.seq) || item.seq < 0 ||
+          !Number.isSafeInteger(end.seq) || end.seq <= item.seq) throw new Error('No durable event')
+      // This plugin deliberately does NOT register a session/flush listener:
+      // waiting for its own queue here would deadlock and feign durability.
+      const flush = ctx.sessions.flush(session)
+      // DSH's flush does not take an AbortSignal. Bound the wait, not the
+      // host's write: a late completion must not continue to open the log.
+      const aborted = new Promise((_,reject) => signal.addEventListener('abort',()=>reject(signal.reason),{once:true}))
+      if (!await Promise.race([flush,aborted])) throw new Error('No persistence acknowledgment')
+      check()
+      const reader = await persistence.open(session.id,'read',{signal})
+      try {
+        check()
+        if (!mainHeader(reader.header,session.id) || reader.inheritedEventCount !== 0 ||
+            reader.id !== session.id || reader.access !== 'read') throw new Error('Unexpected session')
+        const [finish] = (await reader.read(end.seq,1,{signal})).events
+        check()
+        if (finish?.seq !== end.seq || finish.type !== 'turn/end' || finish.data.turn !== end.data.turn ||
+            finish.data.reason.kind !== 'completed') throw new Error('No matching completed turn')
+        const [event] = (await reader.read(item.seq,1,{signal})).events
+        check()
+        const m = event?.data
+        if (event?.seq !== item.seq || event.type !== 'user/message' || m.id !== item.id || m.role !== 'user' ||
+            m.source?.kind !== 'user' || m.content.length !== 1 || m.content[0].type !== 'text' ||
+            createHash('sha256').update(m.content[0].text).digest('hex') !== item.digest) {
+          throw new Error('User message changed')
+        }
+        return m.content[0].text
+      } finally { await reader.close() }
+    }
     const call = (session, input, signal) => {
-      if (!allowed(session)) throw new Error('PA scope unavailable')
+      if (!allowed(session,input.learn === true)) throw new Error('PA scope unavailable')
       const stop = signal ? AbortSignal.any([signal, lifetime.signal]) : lifetime.signal
       stop.throwIfAborted()
       return sessions.get(session).pipe.run(input, stop)
@@ -126,7 +185,8 @@ export function createBridge(options) {
       const session = agent.session
       if (!allowed(session)) return
       sessions.get(session)?.pipe.close()
-      const state = {turns:new Map(), queue:Promise.resolve(), compressed:false, pipe:transport(config,lifetime.signal)}
+      const state = {turns:new Map(), queue:Promise.resolve(), compressed:false, remaining:config.maxLearn,
+        pipe:transport(config,lifetime.signal)}
       sessions.set(session, state)
       try {
         // Readiness only. The first admitted human step obtains a fresh snapshot.
@@ -139,10 +199,12 @@ export function createBridge(options) {
       const session = agent.session
       const state = sessions.get(session)
       if (!state || decision.kind === 'reject' || signal.aborted) return decision
-      if (!allowed(session)) { state.pipe.close(); return decision }
+      if (!allowed(session)) { state.pipe.close(); state.turns.clear(); return decision }
       const human = messages.filter(m => m.source?.kind === 'user' && decision.messages.includes(m))
       const restore = state.compressed && step > 1 && state.turns.has(turn) && !messages.length
-      if (human.length !== 1 && !restore) return decision
+      // Do not let a schedule/tool message ride along on an admitted human turn.
+      if (!restore && (messages.length !== 1 || human.length !== 1)) return decision
+      if (decision.messages.some(m => m.source?.kind === 'schedule')) return decision
       try {
         const budget = AbortSignal.timeout(config.recallMs)
         const stop = AbortSignal.any([signal, budget, lifetime.signal])
@@ -157,14 +219,16 @@ export function createBridge(options) {
               typeof message.id !== 'string' || !message.id) return decision
           const user = message.content[0].text
           if (typeof user !== 'string' || !user.trim() || user.length > 4000) return decision
+          if (state.turns.get(turn)?.has(message.id)) return decision
           const event = createHash('sha256').update(JSON.stringify(['dsh', session.id, message.id])).digest('hex')
+          const learn = state.remaining > 0 && allowed(session,true)
           result = await call(session, {phase:'before', event, user, interactive:true}, stop)
-          if (result.read_only) {
-            report('read-only')
-          } else {
-            if (!state.turns.has(turn)) state.turns.set(turn, new Map())
-            state.turns.get(turn).set(message.id, {event, user, committed:false})
-          }
+          if (result.duplicate) return decision
+          if (!state.turns.has(turn)) state.turns.set(turn, new Map())
+          const readOnly = result.read_only === true
+          if (readOnly) report('read-only')
+          state.turns.get(turn).set(message.id, {id:message.id,event,readOnly,learn,
+            digest:learn && !readOnly ? createHash('sha256').update(user).digest('hex') : undefined})
         }
         if (!allowed(session) || stop.aborted || performance.now()-started > config.recallMs) return decision
         state.compressed = false
@@ -178,7 +242,7 @@ export function createBridge(options) {
       if (event.type === 'user/message' && event.data.source.kind === 'user') {
         for (const entries of state.turns.values()) {
           const item = entries.get(event.data.id)
-          if (item) item.committed = true
+          if (item && item.seq === undefined) item.seq = event.seq
         }
       }
       if (event.type !== 'turn/end') return
@@ -187,21 +251,37 @@ export function createBridge(options) {
       if (!batch || !allowed(session)) return
       state.busy = true
       for (const item of batch.values()) {
+        if (item.readOnly) continue
         state.queue = state.queue.then(async () => {
-          const completed = item.committed && event.data.reason.kind === 'completed'
-          const res = await call(session, {phase:'after', event:item.event,
-            user:completed ? item.user : '', outcome:completed ? 'completed' : 'interrupted'})
+          if (sessions.get(session) !== state || !allowed(session)) return
+          const completed = Number.isSafeInteger(item.seq) && event.data.reason.kind === 'completed'
+          let user = ''
+          if (completed && item.learn && state.remaining > 0 && allowed(session,true)) {
+            // Reserve before any persistence work. Failed reads also cost budget.
+            state.remaining--
+            try {
+              user = await committedText(session,state,item,event)
+            } catch {
+              // Leave the durable open marker for explicit review. Never learn
+              // from stale transient input or silently replay a lost write.
+              report('unconfirmed')
+              return
+            }
+          }
+          if (sessions.get(session) !== state || !allowed(session)) return
+          const learn = !!user && allowed(session,true)
+          const res = await call(session, {phase:'after', event:item.event, learn,
+            user:learn ? user : '', outcome:completed ? 'completed' : 'interrupted'})
           report(completed ? 'completed' : 'interrupted', res.review_counts)
         }).catch(() => report('unavailable'))
       }
       const queued = state.queue
       queued.then(() => { if (state.queue === queued) state.busy = false })
     })
-    ctx.on('session/flush', session => sessions.get(session)?.queue)
     ctx.on('session/disposed', session => {
       sessions.get(session)?.pipe.close()
       sessions.delete(session)
     })
   }
-  return {plugin:{name:'open-pa-go-host', apply}, drain:session => sessions.get(session)?.queue}
+  return {plugin:{name:'open-pa-go-host', inject:['sessions'], apply}, drain:session => sessions.get(session)?.queue}
 }

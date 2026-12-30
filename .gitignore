@@ -19,6 +19,7 @@
 !/engine/dsh/
 /engine/dsh/*
 !/engine/dsh/bridge.mjs
+!/engine/dsh/wake.mjs
 !/engine/adapters.py
 !/engine/mcp_stdio.py
 !/engine/portable.py
@@ -27,6 +28,7 @@
 /engine/lab/*
 !/engine/lab/verify.py
 !/engine/lab/dsh.mjs
+!/engine/lab/schedule.mjs
 !/engine/lab/mcp_client.mjs
 !/engine/lab/recall_bench.py
 !/engine/tests/
@@ -40,6 +42,7 @@
 !/engine/tests/test_proactive.py
 !/engine/tests/test_learning.py
 !/engine/tests/test_dsh.py
+!/engine/tests/test_schedule.py
 !/engine/tests/test_commands.py
 !/engine/tests/test_mcp.py
 !/engine/tests/test_clients.py

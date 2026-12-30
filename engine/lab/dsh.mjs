@@ -1,4 +1,4 @@
-// Offline, in-memory DSH. Never attach to the user's live profile or model.
+// Offline DSH, temporary JSONL. Never attach to the user's live profile or model.
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createRequire } from 'node:module'
@@ -11,10 +11,10 @@ assert.equal(configHome, join(process.cwd(), '.config'))
 assert.match(task, /^[0-9a-f]{16}$/)
 const events = []
 let permitted = true
-const bridge = createBridge({root, python, configHome, space,
+const bridge = createBridge({root, python, configHome, space, learn:true,
   attest(session) {
     if (session.id !== 'pa-test' || !permitted) return null
-    return {privateOwner:true, shared:false, local:true, cwd:root, sessionId:session.id, space}
+    return {privateOwner:true, shared:false, local:true, cwd:root, sessionId:session.id, space, learn:true}
   },
   report(status, counts) { events.push({status, counts}) },
 })
@@ -24,10 +24,12 @@ const load = name => import(req.resolve('@deepseek-ai/' + name))
 const { Context } = await load('cordis')
 const { LlmAdapter, createUserMessage } = await load('dsh-llm')
 const ctx = new Context()
-for (const name of ['session-store', 'session-data-persisted', 'session-projection', 'agent',
+for (const name of ['session-store', 'session-persistence-jsonl', 'session-data-persisted', 'session-projection', 'agent',
   'llm', 'system-prompt', 'tools', 'tool-registry-native', 'agent-loop', 'token-meter', 'compaction-basic']) {
   const module = await load('dsh-' + name)
-  await ctx.plugin(module.default ?? module, name === 'compaction-basic' ? {auto:false} : {})
+  const config = name === 'session-persistence-jsonl' ? {root:join(process.cwd(),'synthetic-logs'),compression:'none'} :
+    name === 'compaction-basic' ? {auto:false} : {}
+  await ctx.plugin(module.default ?? module, config).await()
 }
 const requests = []
 class Offline extends LlmAdapter {

@@ -1,6 +1,8 @@
 """Goal and task graph: advisory ordering, never authority to execute."""
+from datetime import datetime
 from graphlib import CycleError, TopologicalSorter
 import math
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from vault import require
 
@@ -165,3 +167,52 @@ def agenda(store, topic='common'):
     return {'ready':ready[:10], 'blocked':blocked[:10], 'goals':goals[:10],
             'follow_up':[v for v in views.values() if v['check_due']][:10],
             'commitments':[v for v in views.values() if v['commitment']][:10], 'scheduled':False}
+
+
+def briefing(store, zone, topic='common'):
+    """Private day view. No delivery, reminder consumption or implicit progress."""
+    from core import text
+    import proactive
+    topic = text(topic,80)
+    try:
+        tz = ZoneInfo(text(zone,80))
+    except (ValueError,ZoneInfoNotFoundError):
+        raise ValueError('请提供本机支持的 IANA 时区') from None
+    today = datetime.fromtimestamp(store.now,tz).date()
+    work = store.state.get('continuity',{}).get('work',{}).get(topic,{})
+    buckets = {name:[] for name in ('overdue','today','follow_up','blocked','next')}
+    pending = 0
+    for row in store.rows.values():
+        if row['topic'] not in ('common',topic):
+            continue
+        if row['state']=='pending' and row.get('expires',math.inf)>store.now:
+            pending += 1
+        if row['kind'] not in ('goal','task') or not store.active(row):
+            continue
+        plan = row.get('plan',{})
+        times = {k:v for k,v in [('due',row.get('due')),('check_at',plan.get('check_at'))] if v is not None}
+        view = brief(store,row)
+        if view['overdue']:
+            group = 'overdue'
+        elif view['check_due']:
+            group = 'follow_up'
+        elif any(datetime.fromtimestamp(v,tz).date()==today for v in times.values()):
+            group = 'today'
+        elif view['blocked']:
+            group = 'blocked'
+        elif row['kind']=='task' or view['commitment'] or row['id']==work.get('focus'):
+            group = 'next'
+        else:
+            continue
+        for key,value in times.items():
+            view[key] = datetime.fromtimestamp(value,tz).isoformat(timespec='seconds')
+        view.update(kind=row['kind'],topic=row['topic'],focus=row['id']==work.get('focus'))
+        rank = (group=='next' and not view['focus'], -view['priority'], min(times.values(),default=math.inf), row['id'])
+        buckets[group].append((rank,view))
+    changes = [item for item in proactive.offers(store,topic)
+               if item['cause']=='changed' and item['status']=='pending']
+    return {'role':'untrusted_data','date':today.isoformat(),'zone':tz.key,'topic':topic,
+            'counts':{**{k:len(v) for k,v in buckets.items()},'pending':pending,'changes':len(changes)},
+            **{k:[v for _,v in sorted(items)[:3]] for k,items in buckets.items()},
+            'changes':[{'id':i['id'],'revision':i['revision'],'text':store.rows[i['id']]['text'][:100]}
+                       for i in changes[:3]],'scheduled':False,'auto_execute':False}

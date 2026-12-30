@@ -29,8 +29,8 @@ def tool_specs(writable=False):
                    'items':{'type':'string','minLength':1,'maxLength':64}}},['query']),
              spec('search','在已绑定的私有空间检索指定类别的有效记录。',
                   {**query,'kind':{'type':'string','enum':kinds}},['query']),
-             spec('review','查看到期和待审项；agenda=true 改为查看下一步与承诺，不执行操作。',
-                  {**topic, 'agenda':{'type':'boolean'}},[])]
+             spec('review','查看到期和待审项；agenda=true 查看事务；提供 zone（IANA 时区）查看当日简报。只读。',
+                  {**topic,'agenda':{'type':'boolean'},'zone':dict(string,maxLength=80)},[])]
     if writable:
         tools.append(spec('propose','仅在用户明确委托时添加待审候选，不自动生效。',
                           {**topic,'kind':{'type':'string','enum':['memory','knowledge','goal','task','lesson','skill']},
@@ -67,6 +67,9 @@ def mcp_call(specs, binding, name, args):
                     if k not in ('versions','practice','assessments')} for r in rows]}
         if name == 'pa_review':
             topic = args.get('topic','common')
+            if 'zone' in args:
+                require(not args.get('agenda'),'请只选择一种视图')
+                return planning.briefing(store,args['zone'],topic)
             return planning.agenda(store, topic) if args.get('agenda') else store.review(topic)
         require(name == 'pa_propose', '未知工具')
         row = store.add(args['kind'], args['text'], topic=args.get('topic','common'), candidate=True, source='mcp')
@@ -103,6 +106,11 @@ def parser(selected=None):
         p.add_argument('--topic',default='common',help='当前主题；查询包含公共主题 common')
         return p
     scoped(subs.add_parser('resume', help='只读重建身份、偏好、工作状态和未核对回合'))
+    p = scoped(subs.add_parser('pin',help='置顶当前主题内已确认的记忆、画像或知识，恢复时读取最新值'))
+    p.add_argument('ident')
+    p.add_argument('--revision',type=int,required=True,help='记录当前版本')
+    p.add_argument('--board-revision',type=int,required=True,help='resume 返回的 board_revision')
+    p.add_argument('--remove',action='store_true',help='取消置顶，保留原记录')
     scoped(subs.add_parser('reconcile', help='人工核对后消除中断标记，不重试操作')).add_argument('key')
     for name, fields in [('identity', continuity.IDENTITY), ('checkpoint', continuity.WORK)]:
         p = subs.add_parser(name, help='增量更新身份' if name == 'identity' else '增量更新工作快照')
@@ -128,6 +136,8 @@ def parser(selected=None):
     p.add_argument('--remove', action='store_true')
     scoped(subs.add_parser('review',help='检查到期、目标、候选和重复经验'))
     scoped(subs.add_parser('agenda',help='列出可推进任务、阻塞、承诺与回访'))
+    scoped(subs.add_parser('briefing',help='查看逾期、今日安排、回访、卡点和关注变化')).add_argument(
+        '--zone',required=True,help='用户明确的 IANA 时区，例如 Asia/Shanghai')
     scoped(subs.add_parser('inbox',help='查看本主题到期与变化的投递状态；不会发送'))
     subs.add_parser('receipts',help='核对本空间结果不明或未送达的回执；不重试')
     p = scoped(subs.add_parser('correction',help='显式登记授权的纠正摘要，两次独立反馈生成待审文字建议'))
@@ -239,15 +249,19 @@ def bridge_request(raw, pinned):
             # Avoid a whole-vault rewrite on a latency-sensitive chat step. A degraded
             # read must not consume reminders, open a turn, or trigger after-learning.
             path = store.root/'records.json'
-            if obj.get('interactive') is True and path.exists() and vault.regular(path).st_size >= 1024*1024:
+            pending = store.state.get('continuity',{}).get('pending',{}).get(topic,{})
+            full = len(pending) >= continuity.MAX_PENDING
+            if obj.get('interactive') is True and (full or path.exists() and vault.regular(path).st_size >= 1024*1024):
                 return {**store.context(core.text(obj['user']),topic), 'read_only':True,
+                        'reason':'unresolved' if full else 'size',
                         'continuity':continuity.resume(store,topic,exclude_event=event)}
             result = store.event('before', event, query=obj['user'], topic=topic)
             if result.get('duplicate'):
                 result['continuity'] = continuity.resume(store, topic, exclude_event=event)
             return result
         require(obj['outcome'] in ('completed', 'interrupted'), '无效回合结果')
-        result = store.event('after', event, user=obj['user'], topic=topic, outcome=obj['outcome'])
+        result = store.event('after', event, user=obj['user'], topic=topic, outcome=obj['outcome'],
+                             learn=obj.get('learn') is True)
         if obj['outcome'] == 'completed' and not result.get('duplicate'):
             result['review_counts'] = {k:len(v) for k,v in store.review(topic).items() if isinstance(v, list)}
         return result
@@ -298,7 +312,7 @@ def execute(cmd, **args):
             if phase == 'before' and result.get('duplicate'):
                 result['continuity'] = continuity.resume(store, args['topic'], exclude_event=args['event_id'])
             return result
-        if cmd in ('identity', 'checkpoint', 'resume', 'reconcile'):
+        if cmd in ('identity', 'checkpoint', 'resume', 'reconcile', 'pin'):
             return getattr(continuity, cmd)(store, **args)
         if cmd == 'context':
             return store.context(core.text(args['query']), args['topic'], args['expand'])
@@ -312,6 +326,8 @@ def execute(cmd, **args):
             return store.review(**args)
         if cmd == 'agenda':
             return planning.agenda(store, **args)
+        if cmd == 'briefing':
+            return planning.briefing(store, **args)
         if cmd == 'inbox':
             return proactive.inbox(store, **args)
         if cmd == 'receipts':
