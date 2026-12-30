@@ -4,19 +4,25 @@ from datetime import datetime
 import math
 import re
 import time
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from vault import require
 
 
-def intent_match(trigger, query):
+def can_interrupt(query):
     from recall import norm
     value = norm(query)
     # Deliberately miss ambiguous requests rather than consume a one-shot reminder.
-    if re.search(r'''[\n\r`“”‘’「」『』《》"<>]|(?:^|\s)'[^']*'|引用|转述|原文|举例|'''
-                 r'取消|撤销|(?:别|不要|不用|不必|停止|关闭|下次).{0,40}提醒|'
-                 r'\b(?:quote|example|cancel|unsubscribe|remind me|do not remind|stop reminding)\b', value):
+    return not re.search(r'''[\n\r`“”‘’「」『』《》"<>]|(?:^|\s)'[^']*'|引用|转述|原文|举例|'''
+                         r'取消|撤销|免打扰|稍后再说|(?:别|不要|不用|不必|停止|关闭|下次|暂停).{0,40}(?:提醒|打扰|提示)|'
+                         r'\b(?:quote|example|cancel|unsubscribe|remind me|do not disturb|do not remind|stop reminding)\b', value)
+
+
+def intent_match(trigger, query):
+    from recall import norm
+    if not can_interrupt(query):
         return False
+    value = norm(query)
     key = norm(trigger)
     if re.fullmatch('[a-z0-9_ ]+', key):
         return bool(re.search(r'(?<![a-z0-9_])' + re.escape(key) + r'(?![a-z0-9_])', value))
@@ -28,6 +34,9 @@ CAUSES = ('due','follow_up','changed')
 
 
 def validate(state):
+    hints = state.get('chat_hints',{})
+    require(isinstance(hints,dict) and all(re.fullmatch('[0-9a-f]{64}',key)
+            and type(at) in (int,float) and math.isfinite(at) for key,at in hints.items()), '对话提醒记录无效')
     for row in state['records'].values():
         if 'notices' in row:
             choices = row['notices']
@@ -164,6 +173,52 @@ class Policy:
             return 'cooldown'
         if sum(t > store.now-86400 for t in previous) >= self.daily_limit:
             return 'budget'
+
+
+def reserve_hint(store, topic, query, grant):
+    """Offer at most one approved occurrence on a human turn, without external IO.
+
+    The trusted host must construct a fresh grant independently of PA data. A
+    reservation is NOT a read receipt or authority to suppress a phone alert.
+    """
+    if not isinstance(grant,dict) or set(grant)!={'topic','zone','expires','allow'} or grant['topic']!=topic:
+        return None
+    allow = grant['allow']
+    if (not isinstance(allow,list) or not 1 <= len(allow) <= 32
+            or not isinstance(grant['zone'],str) or not 1 <= len(grant['zone']) <= 80
+            or type(grant['expires']) not in (int,float) or not store.now < grant['expires'] < 253402300800
+            or not can_interrupt(query)):
+        return None
+    authorized = set()
+    for rule in allow:
+        if (not isinstance(rule,dict) or set(rule)!={'id','revision','cause'}
+                or not isinstance(rule['id'],str) or not re.fullmatch('[0-9a-f]{16}',rule['id'])
+                or type(rule['revision']) is not int or rule['revision']<1 or rule['cause'] not in CAUSES):
+            return None
+        authorized.add((rule['id'],rule['revision'],rule['cause']))
+    try:
+        policy = Policy(topic,grant['zone'],grant['expires'],daily_limit=2,cooldown=21600)
+    except (ValueError,ZoneInfoNotFoundError,OSError):
+        return None
+    if policy.quiet(store.now):
+        return None
+    history = store.state.get('chat_hints',{})
+    recent = [at for at in history.values() if at > store.now-86400]
+    recent.extend(r['at'] for r in store.state.get('receipts',{}).values()
+                  if r['status']!='revoked' and r['at'] > store.now-86400)
+    if len(recent)>=policy.daily_limit or (recent and max(recent)+policy.cooldown>store.now):
+        return None
+    eligible = (i for i in offers(store,topic) if i['status']=='pending' and i['key'] not in history
+                and i['priority']>=policy.minimum and (i['id'],i['revision'],i['cause']) in authorized)
+    item = min(eligible,key=lambda i:(-i['priority'],CAUSES.index(i['cause']),i['occurrence'],i['id']),default=None)
+    if not item:
+        return None
+    # Reserve alongside 'before' and its event key. On timeout never assume the
+    # prompt was shown; the original remains in inbox for manual review.
+    store.state.setdefault('chat_hints',{})[item['key']] = store.now
+    store.dirty = True
+    return {'id':item['id'],'revision':item['revision'],'cause':item['cause'],
+            'text':store.rows[item['id']]['text'][:100],'status':'offered','auto_execute':False}
 
 
 def next_wake(store, policy, authorized_ids, *, cause=None):

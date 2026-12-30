@@ -85,10 +85,16 @@ function contextMessage(result) {
     if (obj && key in obj) { delete obj[key]; data.partial = true }
   }
   // Keep identity and live focus even if optional context exceeds the budget.
+  const hint = result.follow_up_hint
+  if (hint) {
+    data.follow_up_hint = hint.id === focus?.id && data.focus?.text ? {...hint,text:undefined} : hint
+    if (size() > 4096) delete data.follow_up_hint
+  }
   for (const [key, entries] of [['reminders', result.reminders], ['pinned', result.continuity.pinned],
     ['route', result.continuity.route], ['preferences', preferences], ['open_tasks', open_tasks], ['items', result.items]]) {
     for (const item of entries ?? []) {
-      if (item.id && (item.id === focus?.id || ['pinned','route','preferences','open_tasks','items'].some(k =>
+      if (item.id && (item.id === focus?.id || (key === 'items' && item.id === data.follow_up_hint?.id) ||
+        ['pinned','route','preferences','open_tasks','items'].some(k =>
         data[k]?.some(v => v.id === item.id)))) continue
       (data[key] ??= []).push(item)
       if (size() > 4096) {
@@ -104,12 +110,13 @@ function contextMessage(result) {
 
 export function createBridge(options) {
   const config = Object.freeze({topic:'common', timeout:1500, idleMs:30000, recallMs:150,
-    learn:false, maxLearn:20, ...options})
+    learn:false, maxLearn:20, chatHints:false, ...options})
   for (const p of [config.root, config.python, config.configHome]) {
     if (!isAbsolute(p) || realpathSync(p) !== p) throw new Error('Use trusted canonical paths')
   }
   if (typeof config.attest !== 'function' || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(config.space) ||
-      typeof config.learn !== 'boolean' || !Number.isInteger(config.maxLearn) || config.maxLearn < 0 || config.maxLearn > 1000 ||
+      typeof config.chatHints !== 'boolean' || typeof config.learn !== 'boolean' ||
+      !Number.isInteger(config.maxLearn) || config.maxLearn < 0 || config.maxLearn > 1000 ||
       !Number.isInteger(config.timeout) || config.timeout < 1 || config.timeout > 10000 ||
       !Number.isInteger(config.idleMs) || config.idleMs < 1 || config.idleMs > 120000 ||
       !Number.isInteger(config.recallMs) || config.recallMs < 1 || config.recallMs > 1500) {
@@ -123,14 +130,35 @@ export function createBridge(options) {
     return h?.cwd === config.root && h.id === id && h.isSeeded === false && h.origin === undefined &&
       h.parentSession === undefined && (h.delegationDepth ?? 0) === 0
   }
-  function allowed(session, learning=false) {
-    if (!mainHeader(session.header, session.id)) return false
+  function currentGrant(session) {
+    if (!mainHeader(session.header, session.id)) return null
     try {
       const p = config.attest(session)
       return p?.privateOwner === true && p.shared === false && p.local === true &&
-        p.cwd === config.root && p.sessionId === session.id && p.space === config.space &&
-        (!learning || (config.learn && p.learn === true))
+        p.cwd === config.root && p.sessionId === session.id && p.space === config.space ? p : null
+    } catch { return null }
+  }
+  function allowed(session, learning=false) {
+    try {
+      const p = currentGrant(session)
+      return !!p && (!learning || (config.learn && p.learn === true))
     } catch { return false }
+  }
+  function chatGrant(session) {
+    if (!config.chatHints) return undefined
+    try {
+      const grant = currentGrant(session)?.chatHints
+      if (!grant || grant.topic !== config.topic || typeof grant.zone !== 'string' || !grant.zone ||
+          grant.zone.length > 80 || !Number.isFinite(grant.expires) || Date.now() >= grant.expires*1000 ||
+          !Array.isArray(grant.allow) || !grant.allow.length || grant.allow.length > 32) return undefined
+      const allow = grant.allow.map(({id,revision,cause}) => ({id,revision,cause}))
+      if (!allow.every(a => typeof a.id === 'string' && /^[a-f0-9]{16}$/.test(a.id) &&
+          Number.isSafeInteger(a.revision) && a.revision > 0 && ['due','follow_up','changed'].includes(a.cause))) {
+        return undefined
+      }
+      // Copy only the approved scope, never pass the host's full policy to the child.
+      return {topic:config.topic,zone:grant.zone,expires:grant.expires,allow}
+    } catch { return undefined }
   }
   function apply(ctx) {
     const lifetime = new AbortController()
@@ -204,7 +232,8 @@ export function createBridge(options) {
       const restore = state.compressed && step > 1 && state.turns.has(turn) && !messages.length
       // Do not let a schedule/tool message ride along on an admitted human turn.
       if (!restore && (messages.length !== 1 || human.length !== 1)) return decision
-      if (decision.messages.some(m => m.source?.kind === 'schedule')) return decision
+      if (decision.messages.some(m => m.source?.kind === 'schedule' ||
+          (m.source?.kind === 'user' && m !== human[0]))) return decision
       try {
         const budget = AbortSignal.timeout(config.recallMs)
         const stop = AbortSignal.any([signal, budget, lifetime.signal])
@@ -222,8 +251,14 @@ export function createBridge(options) {
           if (state.turns.get(turn)?.has(message.id)) return decision
           const event = createHash('sha256').update(JSON.stringify(['dsh', session.id, message.id])).digest('hex')
           const learn = state.remaining > 0 && allowed(session,true)
-          result = await call(session, {phase:'before', event, user, interactive:true}, stop)
+          // A follow-up may ride only on the first human step, not a tool
+          // continuation or compaction. A changed grant drops this one hint.
+          const grant = step === 1 ? chatGrant(session) : undefined
+          result = await call(session, {phase:'before', event, user, interactive:true,chat_hints:grant}, stop)
           if (result.duplicate) return decision
+          if (result.follow_up_hint && (!grant || JSON.stringify(grant) !== JSON.stringify(chatGrant(session)))) {
+            delete result.follow_up_hint
+          }
           if (!state.turns.has(turn)) state.turns.set(turn, new Map())
           const readOnly = result.read_only === true
           if (readOnly) report('read-only')

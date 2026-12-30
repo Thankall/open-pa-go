@@ -15,13 +15,16 @@ import vault
 from vault import require
 
 
-def tool_specs(writable=False):
+def tool_specs(writable=False, *, only_topic=None):
     def spec(name, description, properties, required):
         return {'name':'pa_' + name, 'description':description,
                 'inputSchema':{'type':'object','properties':properties,'required':required,
                                'additionalProperties':False}}
     string = {'type':'string', 'minLength':1, 'maxLength':4000}
     topic = {'topic':dict(string, maxLength=80)}
+    if only_topic is not None:
+        require(not writable,'限定主题连接不能开放写入')
+        topic['topic']['enum'] = [core.text(only_topic,80)]
     query = {**topic,'query':string}
     kinds = ['memory','profile','knowledge','goal','task','lesson','skill']
     tools = [spec('context','召回少量相关资料；resume=true 另取身份与工作状态。仅供参考。',
@@ -29,13 +32,29 @@ def tool_specs(writable=False):
                    'items':{'type':'string','minLength':1,'maxLength':64}}},['query']),
              spec('search','在已绑定的私有空间检索指定类别的有效记录。',
                   {**query,'kind':{'type':'string','enum':kinds}},['query']),
-             spec('review','查看到期和待审项；agenda=true 查看事务；提供 zone（IANA 时区）查看当日简报。只读。',
-                  {**topic,'agenda':{'type':'boolean'},'zone':dict(string,maxLength=80)},[])]
+             spec('review','只读复盘。agenda=true 查看事务；inbox=true 查看待提醒；zone 指定当日简报的 IANA 时区。三选一。',
+                  {**topic,'agenda':{'type':'boolean'},'inbox':{'type':'boolean'},'zone':dict(string,maxLength=80)},[])]
     if writable:
         tools.append(spec('propose','仅在用户明确委托时添加待审候选，不自动生效。',
                           {**topic,'kind':{'type':'string','enum':['memory','knowledge','goal','task','lesson','skill']},
                            'text':string},['kind','text']))
     return tools
+
+
+def topic_view(store, topic):
+    """Read projection only. Never save a filtered view over the real vault."""
+    state = store.state
+    section = state.get('continuity',{})
+    def selected(mapping):
+        return {topic:mapping[topic]} if topic in mapping else {}
+    projected = {
+        'schema':state['schema'],'space_id':state['space_id'],'events':{},
+        'records':{k:r for k,r in store.rows.items() if r['topic']==topic},
+        'pins':selected(state.get('pins',{})),
+        'continuity':{'work':selected(section.get('work',{}))},
+        'receipts':state.get('receipts',{}),
+    }
+    return core.Core(store.root,projected,store.now)
 
 
 def mcp_call(specs, binding, name, args):
@@ -54,23 +73,45 @@ def mcp_call(specs, binding, name, args):
             continue
         core.text(v,field.get('maxLength',80))
         require('enum' not in field or v in field['enum'], '类型错误')
-    with core.transaction(expected=binding) as store:
+    restriction = schema['properties']['topic'].get('enum')
+    if restriction:
+        require(name in ('pa_context','pa_search','pa_review'),'限定主题连接只读')
+        args = {**args,'topic':restriction[0]}
+    if name == 'pa_review':
+        require(sum((args.get('agenda',False),args.get('inbox',False),'zone' in args))<=1,'请只选择一种视图')
+    with core.transaction(expected=binding) as original:
+        store = topic_view(original,args['topic']) if restriction else original
         if name == 'pa_context':
             topic = args.get('topic', 'common')
-            result = store.context(args['query'], topic, args.get('expand', []))
+            result = store.context(args['query'], topic, args.get('expand', []),legacy=not restriction)
             if args.get('resume'):
                 result['continuity'] = continuity.resume(store, topic)
+                if restriction:
+                    result['continuity'].update(identity=None,needs_check=None,scope='topic_only')
             return result
         if name == 'pa_search':
             rows = store.search(limit=5, **args)
-            return {'role':'untrusted_data','items':[{k:v for k,v in r.items()
-                    if k not in ('versions','practice','assessments')} for r in rows]}
+            fields = {'id','kind','topic','text','revision','state','key','category','facet','updated',
+                      'importance','expires','due','parent','related','source'}
+            if not restriction:
+                fields.update(('plan','created','observations','evidence'))
+            return {'role':'untrusted_data','items':[{k:v for k,v in r.items() if k in fields} for r in rows]}
         if name == 'pa_review':
             topic = args.get('topic','common')
             if 'zone' in args:
-                require(not args.get('agenda'),'请只选择一种视图')
                 return planning.briefing(store,args['zone'],topic)
-            return planning.agenda(store, topic) if args.get('agenda') else store.review(topic)
+            if args.get('inbox'):
+                items = proactive.inbox(store,topic,details=True)['items']
+                return {'role':'untrusted_data','topic':topic,'items':[{k:i[k] for k in
+                        ('id','revision','title','cause','status','priority')} for i in items[:10]],
+                        'more':len(items)>10,'scheduled':False,'can_send':False}
+            if args.get('agenda'):
+                return planning.agenda(store,topic)
+            result = store.review(topic)
+            if restriction:
+                result.pop('pending')
+                result['scope'] = 'topic_only'
+            return result
         require(name == 'pa_propose', '未知工具')
         row = store.add(args['kind'], args['text'], topic=args.get('topic','common'), candidate=True, source='mcp')
         return {'id':row['id'], 'state':row['state']}
@@ -87,9 +128,12 @@ def parser(selected=None):
         p = subs.add_parser(cmd,help='工作区适配：默认只预览')
         p.add_argument('host')
         p.add_argument('--apply', action='store_true')
-    subs.add_parser('connect',help='识别宿主线索，预览私有客户端接入配置，不修改配置').add_argument(
-        'host',nargs='?',default='auto')
-    subs.add_parser('mcp',help='stdio MCP；默认只读').add_argument('--allow-proposals',action='store_true')
+    p = subs.add_parser('connect',help='识别宿主线索，预览私有客户端接入配置，不修改配置')
+    p.add_argument('host',nargs='?',default='auto')
+    p.add_argument('--only-topic',help='生成只返回一个主题的只读 MCP 配置')
+    access = subs.add_parser('mcp',help='stdio MCP；默认只读').add_mutually_exclusive_group()
+    access.add_argument('--allow-proposals',action='store_true')
+    access.add_argument('--only-topic',help='只返回此主题，不含其他主题、身份设定、旧笔记和待审正文')
     subs.add_parser('verify',help='只读核验离线资料快照，不查绑定、不恢复').add_argument('source',type=Path)
     p = subs.add_parser('migrate',help='将明确指定的旧版笔记和资料复制到新库，不切换绑定')
     p.add_argument('source',type=Path)
@@ -229,22 +273,25 @@ def parser(selected=None):
     hook.add_argument('phase',choices=['before','after'])
     hook.add_argument('--archive',action='store_true',help='仅已获授权的 after 保存可见消息')
     hook.add_argument('--standalone',action='store_true',help='仅有输入回调时使用：匹配意图，不跟踪回合或学习')
+    hook.add_argument('--chat-hints',action='store_true',help='仅限可信宿主：按本次独立授权附一条到期或变化提示')
     subs.add_parser('bridge', help='从 stdin 读取已核验私有宿主的生命周期事件').add_argument(
         '--stream', action='store_true', help='同一私有会话内使用有界 JSON 行，关闭管道即退出')
     return cli
 
 
-def hook_input(phase, archive, standalone=False):
+def hook_input(phase, archive, standalone=False, chat_hints=False):
     raw = sys.stdin.buffer.read(65537)
     require(len(raw) <= 65536, '事件过大')
     obj = json.loads(raw,object_pairs_hook=vault.unique_fields)
     require(isinstance(obj,dict) and obj.get('source')=='human' and obj.get('private') is True,
             '只接收经宿主判定的个人真人事件')
     require(not standalone or phase=='before','单次入口不支持 after')
+    require(not chat_hints or phase=='before' and isinstance(obj.get('chat_hints'),dict),
+            '对话跟进仅限 before 且须提供宿主许可范围')
     common = dict(event_id=core.text(obj.get('event'),160), topic=core.text(obj.get('topic','common'),80))
     if phase=='before':
         require(not archive, 'before 不支持归档')
-        return dict(common,query=obj['user'],standalone=standalone)
+        return dict(common,query=obj['user'],standalone=standalone,chat_hints=obj['chat_hints'] if chat_hints else None)
     return dict(common,user=obj['user'],reply=obj.get('reply',''),outcome=obj['outcome'],archive=archive)
 
 
@@ -279,7 +326,7 @@ def bridge_request(raw, pinned):
                 return {**store.context(core.text(obj['user']),topic), 'read_only':True,
                         'reason':'unresolved' if full else 'size',
                         'continuity':continuity.resume(store,topic,exclude_event=event)}
-            result = store.event('before', event, query=obj['user'], topic=topic)
+            result = store.event('before', event, query=obj['user'], topic=topic,chat_hints=obj.get('chat_hints'))
             if result.get('duplicate'):
                 result['continuity'] = continuity.resume(store, topic, exclude_event=event)
             return result
@@ -315,7 +362,7 @@ def execute(cmd, **args):
     if cmd == 'mcp':
         from mcp_stdio import serve
         binding = core.bound()
-        specs = tool_specs(args['allow_proposals'])
+        specs = tool_specs(args['allow_proposals'],only_topic=args.get('only_topic'))
         serve(specs,lambda name, params: mcp_call(specs,binding,name,params))
         return None
     if cmd in ('backup','restore','verify','migrate'):

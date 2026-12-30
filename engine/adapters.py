@@ -45,8 +45,13 @@ def discover():
             'verified':False, 'private_session':'unknown', 'automatic_hooks':False}
 
 
-def connect(host='auto'):
+def connect(host='auto', *, only_topic=None):
     """Generate one local preview, never apply a profile or launch a server."""
+    if only_topic is not None:
+        from core import text
+        only_topic = text(only_topic,80)
+        vault.require(only_topic.isprintable() and not any(c in only_topic for c in '$%{}'),
+                      '主题不可含换行或客户端变量标记')
     detection = discover()
     selected = host.strip().lower().replace(' ', '-').replace('_', '-')
     if selected == 'auto':
@@ -62,6 +67,7 @@ def connect(host='auto'):
     root = _root()
     vault.require(_state(root,'pa.py')=='present', '缺少安全的程序入口')
     if rules in ('generic','skill'):
+        vault.require(only_topic is None,'工作区规则不能限制资料范围，请改用 connect mcp --only-topic')
         return {**result,'access':'manual','format':'workspace-rule','preview':_snippet(rules)}
     python = str(Path(sys.executable).resolve(strict=True))
     entry = str(root/'pa.py')
@@ -69,6 +75,9 @@ def connect(host='auto'):
     # redirect execution through host credentials, environment or included files.
     vault.require(not any(c in python+entry for c in ('\r','\n','$','{env:', '{file:')), '路径含客户端替换标记')
     server = {'command':python,'args':['-I','-B',entry,'mcp']}
+    if only_topic is not None:
+        server['args'].append('--only-topic='+only_topic)
+        result['scope'] = 'topic_only'
     name = 'open-pa-go'
     if client == 'codex':
         quote = lambda s: json.dumps(s, ensure_ascii=False)

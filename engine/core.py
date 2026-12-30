@@ -291,7 +291,7 @@ class Core:
     def search(self, query='', kind=None, topic='common', limit=10, state='active', expand=()):
         return recall.search(self, query, kind, topic, limit, state, expand)
 
-    def context(self, query, topic='common', expand=()):
+    def context(self, query, topic='common', expand=(), *, legacy=True):
         hidden, hidden_lines = recall.shadowed(self,topic)
         matches = self.search(query, topic=topic, limit=4, expand=expand)
         if matches and len(matches) < 4:
@@ -309,7 +309,7 @@ class Core:
                      'updated':r['updated'],
                      'text':((r['key'] + ': ' if 'key' in r else '') + r['text'])[:300]} for r in matches[:4]]
         # v0.3/v0.4 notes remain human-owned; never rewrite them as structured facts.
-        for name in ('记忆.md','事务.md'):
+        for name in (('记忆.md','事务.md') if legacy else ()):
             if len(excerpts) >= 4 or not query:
                 break
             with (self.root / name).open(encoding='utf8') as stream:
@@ -376,7 +376,7 @@ class Core:
         self.dirty = True
         return result
 
-    def before(self, query, topic='common'):
+    def before(self, query, topic='common', chat_hints=None):
         query = text(query)
         result = self.context(query, topic)
         hits = []
@@ -390,6 +390,12 @@ class Core:
             hits.append({'id':r['id'],'reminder':r['text'][:300]})
             if len(hits) == 3:
                 break
+        # Explicit intent matches take precedence. Do not stack unrelated follow-ups
+        # on top of them or on a turn whose earlier outcome still needs review.
+        if chat_hints and not hits and not self.state.get('continuity',{}).get('pending',{}).get(topic):
+            hint = proactive.reserve_hint(self,topic,query,chat_hints)
+            if hint:
+                result['follow_up_hint'] = hint
         return {**result, 'reminders': hits}
 
     def after(self, user, reply='', topic='common', archive=False, outcome='completed', evidence=None, learn=True):
