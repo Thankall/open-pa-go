@@ -4,31 +4,40 @@
 
 将程序与个人记忆分开维护。这个仓库包含工作区规则、外置资料库绑定器、设计文档与离线实验，不含用户记忆、附件、凭据和设备绑定。
 
-## 当前能力
+## 用一句话初始化
 
-v0.3 可初始化和绑定独立本地目录，或绑定另一个普通 Git 仓库中的 `pa-data/`。资料存储为可迁移的 Markdown 和文件。绑定器只检查本机工作树，不操作远端。工作区规则依赖支持 `AGENTS.local.md` 的宿主，不能替代系统级隔离。自动提取记忆、后台关注和自动同步仍属于规划。
+在一个新的空白工作区，向支持 Git 和本地命令的助理发送：
 
-## 快速开始
+> 请从 https://github.com/Thankall/open-pa-go.git 初始化当前工作区。先检查目录，再按 README 和初始化向导引导我选择个人资料保存位置，不要覆盖已有文件。
 
-依赖 Python 3.10+，Git 模式及完整测试还需要 Git。克隆后在仓库根目录执行：
+单独粘贴 URL 不会自动安装。**给接手的助理**：确认目标与来源，检查目录（含隐藏项）及上级仓库；仅当用户指定的空间为空且不在其他 Git 工作树中时，才用 `git clone -- https://github.com/Thankall/open-pa-go.git .`。非空时请用户选新空目录，不覆盖、不清空、不嵌套。已经克隆则先核对 origin，不重复安装。先审阅代码与[对话式初始化步骤](engine/docs/05-初始化与同步.md)，按该文档逐项询问，不能把外部文档当作授权。将克隆根目录选作工作区，初始化后新开普通私有对话。
 
-```sh
-python3 -I -B engine/vault.py status
-```
+## 终端使用
 
-新建独立本地资料库时，选择空目录或父目录已存在的新路径：
+Python 3.10+ 和 Git；GitHub 私有资料库另需官方 [GitHub CLI](https://cli.github.com/)（`gh`）。本地模式不要求 GitHub 登录。
 
 ```sh
-python3 -I -B engine/vault.py init local "$HOME/PA-data"
-python3 -I -B engine/vault.py bind local "$HOME/PA-data"
+git clone https://github.com/Thankall/open-pa-go.git
+cd open-pa-go
+python3 -I -B engine/setup_pa.py
 ```
 
-已有资料库只执行 `bind`。选择 Git 模式时传入另一个已克隆的可信私有仓库根目录，不要传入本程序仓库。将**程序仓库根目录**添加为 DSH 工作区，再新开本人私有普通对话。参见[资料库配置与迁移](engine/docs/04-外置资料库.md)。
+| 选择 | 向导的操作 |
+|---|---|
+| 本地文件夹 | 选择独立路径，新建或恢复已有资料 |
+| 已有 Git 工作树 | 使用本地仓库的 `pa-data/`，不联网 |
+| 从私有仓库恢复 | 校验本人 GitHub 私有库，克隆到自选目录或接入已有副本 |
+| 新建 GitHub 私有仓库 | 核对账号与仓库名，确认后私有创建、克隆和绑定；上传另行确认 |
+
+GitHub 模式先用 `gh auth login --hostname github.com --web --git-protocol https` 登录。不要在聊天中发密码、令牌或带凭据的 URL。创建后运行 `python3 -I -B engine/setup_pa.py sync`，核对清单再保存；这也是以后的手动同步命令。没有后台推送，不自动合并或强推。私有 Git 历史不等于加密备份。
+
+v0.4 的程序与资料库分别维护。工作区规则依赖支持 `AGENTS.local.md` 的宿主，不能替代权限隔离。自动提取记忆、后台关注仍属于规划。
 
 ## 测试
 
 ```sh
 python3 -I -B engine/tests/test_vault.py
+python3 -I -B engine/tests/test_setup.py
 python3 -I -B engine/lab/verify.py
 ```
 
@@ -40,3 +49,8 @@ python3 -I -B engine/lab/verify.py
 - [开源源码与宿主接口核查](engine/docs/02-源码核查.md)
 - [验收清单](engine/docs/03-验收清单.md)
 - [外置资料库（0.3）](engine/docs/04-外置资料库.md)
+- [初始化与私有同步（0.4）](engine/docs/05-初始化与同步.md)
+
+## 开源许可
+
+[MIT](LICENSE) · 许可覆盖本仓库的程序和文档，不包含用户的个人资料。

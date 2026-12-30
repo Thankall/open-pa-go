@@ -47,10 +47,15 @@ def config_file():
     return d / (key + '.json')
 
 
-def data_root(mode, path):
+def check_location(path):
     p = clean(path)
     separate(p, WORKSPACE)
     separate(p, config_file().parent)
+    return p
+
+
+def data_root(mode, path):
+    p = check_location(path)
     if mode == 'local':
         require(checkout(p) is None, '本地目录位于 Git 工作树内，请改用独立目录或 git 模式')
         return p
@@ -119,6 +124,31 @@ def locate():
     return {'status': 'bound', 'mode': conf['mode'], 'space_id': sid, 'root': str(root)}
 
 
+def initialize(mode, path):
+    root = data_root(mode, path)
+    root.mkdir(mode=0o700, exist_ok=True)
+    require(not any(root.iterdir()), '仅可初始化空目录；已有资料库请使用 bind')
+    for name, text in FILES.items():
+        dest = root / name
+        dest.parent.mkdir(mode=0o700, exist_ok=True)
+        write_new(dest, text)
+    write_new(root / 'space.json', {'schema': 1, 'space_id': str(uuid.uuid4())})
+    return validate(root)
+
+
+def bind(mode, path, *, github=None):
+    cfg = config_file()
+    require(not os.path.lexists(cfg), '已绑定；必须先显式解绑才能切换')
+    sid = validate(data_root(mode, path))
+    cfg.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    config = {'schema': 1, 'workspace': str(WORKSPACE), 'mode': mode,
+              'path': str(clean(path)), 'space_id': sid}
+    if github is not None:
+        config['github'] = github
+    write_new(cfg, config)
+    return {'status': 'bound', 'mode': mode, 'space_id': sid}
+
+
 def run(args):
     cfg = config_file()
     if args.command in ('status', 'locate'):
@@ -132,22 +162,10 @@ def run(args):
             require(load(cfg).get('workspace') == str(WORKSPACE), '工作区标识不匹配')
             cfg.unlink()  # Only the known, verified host binding. Never touch the vault.
         return {'status': 'unbound'}
-    root = data_root(args.mode, args.path)
     if args.command == 'init':
-        root.mkdir(mode=0o700, exist_ok=True)
-        require(not any(root.iterdir()), '仅可初始化空目录；已有资料库请使用 bind')
-        for name, text in FILES.items():
-            dest = root / name
-            dest.parent.mkdir(mode=0o700, exist_ok=True)
-            write_new(dest, text)
-        write_new(root / 'space.json', {'schema': 1, 'space_id': str(uuid.uuid4())})
-        return {'status': 'initialized', 'space_id': validate(root), 'binding_changed': False}
-    require(not os.path.lexists(cfg), '已绑定；必须先显式解绑才能切换')
-    sid = validate(root)
-    cfg.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-    write_new(cfg, {'schema': 1, 'workspace': str(WORKSPACE), 'mode': args.mode,
-                    'path': str(clean(args.path)), 'space_id': sid})
-    return {'status': 'bound', 'mode': args.mode, 'space_id': sid}
+        sid = initialize(args.mode, args.path)
+        return {'status': 'initialized', 'space_id': sid, 'binding_changed': False}
+    return bind(args.mode, args.path)
 
 
 def main():
