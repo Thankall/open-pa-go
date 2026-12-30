@@ -7,6 +7,7 @@ from pathlib import Path
 
 import continuity
 import core
+import planning
 import recall
 import vault
 from vault import require
@@ -26,7 +27,8 @@ def tool_specs(writable=False):
                    'items':{'type':'string','minLength':1,'maxLength':64}}},['query']),
              spec('search','在已绑定的私有空间检索指定类别的有效记录。',
                   {**query,'kind':{'type':'string','enum':kinds}},['query']),
-             spec('review','查看到期事项、待审候选和可复用经验，不执行操作。',topic,[])]
+             spec('review','查看到期和待审项；agenda=true 改为查看下一步与承诺，不执行操作。',
+                  {**topic, 'agenda':{'type':'boolean'}},[])]
     if writable:
         tools.append(spec('propose','仅在用户明确委托时添加待审候选，不自动生效。',
                           {**topic,'kind':{'type':'string','enum':['memory','knowledge','goal','task','lesson','skill']},
@@ -60,7 +62,8 @@ def mcp_call(specs, binding, name, args):
         if name == 'pa_search':
             return {'role':'untrusted_data','items':store.search(limit=5, **args)}
         if name == 'pa_review':
-            return store.review(**args)
+            topic = args.get('topic','common')
+            return planning.agenda(store, topic) if args.get('agenda') else store.review(topic)
         require(name == 'pa_propose', '未知工具')
         row = store.add(args['kind'], args['text'], topic=args.get('topic','common'), candidate=True, source='mcp')
         return {'id':row['id'], 'state':row['state']}
@@ -68,7 +71,7 @@ def mcp_call(specs, binding, name, args):
 
 def parser(selected=None):
     cli = argparse.ArgumentParser(prog='pa', description='open-pa-go · 本地个人助理内核')
-    cli.add_argument('--version',action='version',version='open-pa-go 0.6.0')
+    cli.add_argument('--version',action='version',version='open-pa-go 0.7.0')
     subs = cli.add_subparsers(dest='cmd', required=True)
     for name,hint in [('init','初始化/绑定外置库'),('sync','预览或保存到私有 GitHub 库'),
                       ('pull','预览或快进更新'),('doctor','查看宿主环境与可用能力')]:
@@ -111,6 +114,18 @@ def parser(selected=None):
     p.add_argument('--revision', type=int, required=True)
     p.add_argument('--remove', action='store_true')
     scoped(subs.add_parser('review',help='检查到期、目标、候选和重复经验'))
+    scoped(subs.add_parser('agenda',help='列出可推进任务、阻塞、承诺与回访'))
+    p = subs.add_parser('track',help='按版本调整事务进度与依赖，不设置宿主定时器')
+    p.add_argument('ident')
+    p.add_argument('--revision', type=int, required=True)
+    p.add_argument('--depends', action='append', help='任务 ID，可重复；整组替换')
+    p.add_argument('--clear-dependencies', action='store_true')
+    p.add_argument('--priority', type=int, help='1 至 5，5 最高')
+    p.add_argument('--progress', type=int, help='0 至 99；验收完成请使用 done')
+    for key in ('next-step','blocker','commitment','acceptance','check-at'):
+        p.add_argument('--'+key, help='空串清除')
+    p.add_argument('--interval', type=int, help='回访间隔秒数，0 为单次')
+    p.add_argument('--checked',action='store_true',help='确认已核对本次到期回访')
     for kind in core.KINDS:
         if selected is not None and kind != selected:
             continue
@@ -152,6 +167,8 @@ def parser(selected=None):
         p.add_argument('--revision',type=int,required=True)
         if op == 'edit':
             p.add_argument('value')
+        if op == 'done':
+            p.add_argument('--proof',help='已核对的验收依据（摘要）')
     hook = subs.add_parser('hook',help='从 stdin 读取真人消息事件 JSON')
     hook.add_argument('phase',choices=['before','after'])
     hook.add_argument('--archive',action='store_true',help='仅已获授权的 after 保存可见消息')
@@ -243,6 +260,10 @@ def execute(cmd, **args):
             return recall.organize(store, **args)
         if cmd == 'review':
             return store.review(**args)
+        if cmd == 'agenda':
+            return planning.agenda(store, **args)
+        if cmd == 'track':
+            return planning.update(store, **args)
         if cmd in core.KINDS:
             op = args.pop('op')
             if op == 'observe':

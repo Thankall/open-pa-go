@@ -133,11 +133,19 @@ def reconcile(store, key, topic='common'):
     return {'acknowledged': True, 'retried': False}
 
 
-def _brief(row):
+def _brief(store, row):
     result = {'id': row['id'], 'revision': row['revision'], 'kind': row['kind'],
               'text': row['text'][:120]}
     if row['kind'] == 'profile':
         result['key'] = row['key'][:40]
+    if row['kind'] in ('goal','task'):
+        import planning
+        blocked = planning.reasons(store, row)
+        if blocked:
+            result['blocked'] = blocked[0][:80]
+        if 'plan' in row:
+            result['progress'] = row['plan'].get('progress', 0)
+            result['next'] = row['plan'].get('next', '')[:80]
     return result
 
 
@@ -158,10 +166,10 @@ def resume(store, topic='common', *, exclude_event=None):
         rows = [r for r in store.rows.values() if r['kind'] == kind and store.active(r)
                 and r['topic'] in ('common', topic)]
         rows.sort(key=lambda r: (r['topic'] == topic, r['updated'], r['id']), reverse=True)
-        return [_brief(r) for r in rows[:limit]]
+        return [_brief(store,r) for r in rows[:limit]]
 
     return {'anchor': ANCHOR, 'role': 'untrusted_data', 'topic': topic,
             'identity': section.get('identity', EMPTY).copy(), 'work': snap,
-            'focus': _brief(focus) if focus else None,
+            'focus': _brief(store,focus) if focus else None,
             'open_tasks': [] if focus else recent('task', 2), 'preferences': recent('profile', 2),
             'needs_check': turns, 'auto_execute': False}

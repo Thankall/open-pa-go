@@ -13,6 +13,7 @@ import tempfile
 import uuid
 
 import continuity
+import planning
 import recall
 from recall import norm, terms
 import vault
@@ -97,12 +98,14 @@ def load_state(root, sid):
             require(isinstance(row.get('trigger'),str) and isinstance(row.get('remaining'),int), '意图不完整')
     continuity.validate(state)
     recall.validate(state)
+    planning.validate(state)
     return state
 
 
 def save_state(root, state):
     continuity.validate(state)
     recall.validate(state)
+    planning.validate(state)
     payload = (json.dumps(state, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + '\n').encode()
     require(len(payload) <= MAX_BYTES, '记录库已满，未写入')
     # No persistent sidecar/index. Readers see the old or the new snapshot, never a mix.
@@ -225,10 +228,12 @@ class Core:
         self.dirty = True
         return row
 
-    def modify(self, action, ident, revision, value=None):
+    def modify(self, action, ident, revision, value=None, proof=None):
         row = self.row(ident, revision)
         if action == 'forget':
             require(not any(r.get('parent') == ident for r in self.rows.values()), '请先处理关联任务')
+            require(not any(ident in r.get('plan',{}).get('depends',[]) for r in self.rows.values()),
+                    '请先处理依赖该记录的任务')
             continuity.invalidate(self, row)
             recall.suppress(self, row)
             recall.detach(self, ident)
@@ -238,6 +243,7 @@ class Core:
             return {'forgotten': ident, 'scope': '当前记录；不含旧聊天、其他记录、Git 历史和备份'}
         if action == 'edit':
             require(row['kind'] not in ('watch','intent'), '规则变更请先取消原规则再新建')
+            require(row['kind'] not in ('task','goal') or row['state'] != 'done', '已完成事项不可改写')
             if row['kind']=='skill':
                 history = row.get('versions',[]) + [row['text']]
                 return self.mark(row, versions=history, text=text(value), state='pending')
@@ -260,7 +266,9 @@ class Core:
             require(action == 'cancel' and row['state'] in ('pending','active'), '当前状态不能取消')
         require(not any(r.get('parent')==ident and r['state'] in ('active','pending') for r in self.rows.values()),
                 '请先完成或取消子任务')
-        return self.mark(row, state='done' if action == 'done' else 'cancelled')
+        if action == 'done':
+            return planning.complete(self, row, proof)
+        return self.mark(row, state='cancelled')
 
     def search(self, query='', kind=None, topic='common', limit=10, state='active', expand=()):
         return recall.search(self, query, kind, topic, limit, state, expand)
@@ -302,7 +310,9 @@ class Core:
         repeated = [r for r in live if r['kind']=='lesson' and r.get('observations',1)>=2]
         def brief(items):
             return [{'id':r['id'], 'revision':r['revision'], 'kind':r['kind'], 'text':r['text'][:180]} for r in items[:10]]
+        overview = planning.agenda(self, topic)
         return {'due':brief(due), 'goals_without_next_step':brief(open_goals),
+                'follow_up':overview['follow_up'], 'blocked':overview['blocked'],
                 'pending':brief([r for r in rows if r['state']=='pending' and r.get('expires',float('inf'))>self.now]),
                 'skill_suggestions':brief(repeated),
                 'background_running':False}

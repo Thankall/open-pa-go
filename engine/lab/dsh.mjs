@@ -1,10 +1,14 @@
 // Offline, in-memory DSH. Never attach to the user's live profile or model.
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import { createRequire } from 'node:module'
 import { join } from 'node:path'
 import { createBridge } from '../dsh/bridge.mjs'
 
-const [root, python, configHome, space] = process.argv.slice(2)
+const [root, python, configHome, space, task] = process.argv.slice(2)
+assert.equal(root, join(process.cwd(), 'copied app'))
+assert.equal(configHome, join(process.cwd(), '.config'))
+assert.match(task, /^[0-9a-f]{16}$/)
 const events = []
 let permitted = true
 const bridge = createBridge({root, python, configHome, space,
@@ -65,6 +69,10 @@ try {
     const data = context.content[0].text
     assert.ok(Buffer.byteLength(data) <= 4096)
     for (const value of ['北星', '合成样稿', '复查封面', '采用公制']) assert.ok(data.includes(value), value)
+    const {focus} = JSON.parse(data.split('\n').at(-1))
+    assert.equal(focus.id, task)
+    assert.equal(focus.revision, i+1)
+    if (i) assert.equal(focus.progress, i*9)
     if (i < 10) {
       assert.ok(data.includes('纸张规格'))
       const result = await ctx.compaction.compactNow(agent, new AbortController().signal)
@@ -73,6 +81,10 @@ try {
       const surface = agent.session.deriveMessages()
       assert.ok(Array.isArray(surface) && !JSON.stringify(surface).includes('北星'),
         'PA state must really leave the active message surface before recovery')
+      // Simulate another authorized client updating the synthetic vault while compressed.
+      execFileSync(python, ['-I','-B',join(root,'pa.py'),'track',task,'--revision',String(i+1),
+        '--progress', String((i+1)*9)], {cwd:root,timeout:5000,
+        env:{HOME:process.cwd(), XDG_CONFIG_HOME:configHome, LANG:'C.UTF-8',PATH:'/usr/bin:/bin'}})
     }
   }
   assert.equal(events.at(-1).counts.pending, 1)

@@ -1,0 +1,167 @@
+"""Goal and task graph: advisory ordering, never authority to execute."""
+from graphlib import CycleError, TopologicalSorter
+import math
+
+from vault import require
+
+
+def validate(state):
+    rows = state['records']
+    graph = {}
+    for ident, row in rows.items():
+        if row['kind'] not in ('goal', 'task'):
+            require('plan' not in row and 'parent' not in row, '非事务不能带有计划')
+            continue
+        if 'parent' in row:
+            parent = rows.get(row['parent'])
+            require(row['kind'] == 'task' and parent and parent['kind'] == 'goal'
+                    and row['topic'] == parent['topic'], '无效父目标')
+        plan = row.get('plan')
+        if 'plan' not in row:
+            continue
+        require(isinstance(plan, dict) and set(plan) <= {'depends', 'priority', 'progress', 'blocker',
+                'next', 'commitment', 'acceptance', 'check_at', 'interval', 'proof', 'verified_at'}, '事务字段无效')
+        for k, lo, hi in [('priority',1,5), ('progress',0,100), ('interval',0,31536000)]:
+            if k in plan:
+                require(type(plan[k]) is int and lo <= plan[k] <= hi, '事务参数越界')
+        for k in ('check_at', 'verified_at'):
+            if k in plan:
+                require(type(plan[k]) in (int,float) and math.isfinite(plan[k]), '时间无效')
+        for k in ('blocker','next','commitment','acceptance','proof'):
+            if k in plan:
+                require(isinstance(plan[k], str) and 0 < len(plan[k]) <= 240, '事务摘要无效')
+        deps = plan.get('depends', [])
+        require(isinstance(deps, list) and len(deps) <= 32 and all(isinstance(k, str) for k in deps)
+                and len(set(deps)) == len(deps), '依赖列表无效')
+        for dep in deps:
+            target = rows.get(dep)
+            require(row['kind'] == 'task' and target and target['kind'] == 'task'
+                    and target['topic'] == row['topic'], '仅可依赖同主题任务')
+        graph[ident] = deps
+        require(plan.get('progress', 0) < 100 or row['state'] == 'done', '未验收不能标记完成')
+        if row['state'] == 'done' and plan.get('acceptance'):
+            require(plan.get('proof') and 'verified_at' in plan, '缺少验收记录')
+        if row['state'] == 'done':
+            require(all(rows[k]['state'] == 'done' for k in deps) and not plan.get('blocker'),
+                    '完成记录存在未解除的阻塞')
+        require(not plan.get('interval') or 'check_at' in plan, '缺少回访时间')
+    try:
+        TopologicalSorter(graph).prepare()
+    except CycleError:
+        raise ValueError('任务依赖不能成环') from None
+
+
+def reasons(store, row):
+    plan = row.get('plan', {})
+    result = []
+    if plan.get('blocker'):
+        result.append(plan['blocker'])
+    if row.get('parent') and not store.active(store.row(row['parent'])):
+        result.append('父目标已失效')
+    for dep in plan.get('depends', []):
+        target = store.row(dep)
+        if target['state'] != 'done':
+            status = target['state'] if store.active(target) or target['state'] != 'active' else 'expired'
+            result.append(f'{dep}:{status}')
+    return result
+
+
+def update(store, ident, revision, *, depends=None, clear_dependencies=False, priority=None,
+           progress=None, blocker=None, next_step=None, commitment=None, acceptance=None,
+           check_at=None, interval=None, checked=False):
+    from core import text, timestamp
+    row = store.row(ident, revision)
+    require(row['kind'] in ('task','goal') and store.active(row), '仅可跟踪有效事务')
+    plan = row.get('plan', {}).copy()
+    require(not (clear_dependencies and depends is not None), '不能同时设置和清除依赖')
+    if depends is not None or clear_dependencies:
+        require(row['kind'] == 'task', '只有任务能设置前置条件')
+        plan['depends'] = [] if clear_dependencies else depends
+    for name, value in [('blocker',blocker), ('next',next_step), ('commitment',commitment),
+                        ('acceptance',acceptance)]:
+        if value == '':
+            plan.pop(name, None)
+        elif value is not None:
+            plan[name] = text(value, 240)
+    for name, value in [('priority',priority), ('progress',progress), ('interval',interval)]:
+        if value is not None:
+            plan[name] = value
+    if check_at == '':
+        plan.pop('check_at', None)
+        plan.pop('interval', None)
+    elif check_at is not None:
+        plan['check_at'] = timestamp(check_at)
+    require(not plan.get('interval') or 'check_at' in plan, '请指定首次回访时间')
+    if checked:
+        require(check_at is None and interval is None and plan.get('check_at', math.inf) <= store.now,
+                '只能确认已到期回访，不能同时改期')
+        previous = plan.pop('check_at')
+        every = plan.get('interval', 0)
+        if every:
+            plan['check_at'] = previous + ((store.now - previous) // every + 1) * every
+    require(plan != row.get('plan', {}), '没有变更')
+    # Validate the proposed graph before touching the live row, even for in-process callers.
+    trial = dict(row, plan=plan)
+    validate({'records': {**store.rows, ident:trial}})
+    if progress is not None and progress > row.get('plan', {}).get('progress', 0):
+        require(not reasons(store, trial), '受阻任务不能上调进度')
+    # A stale checkpoint must not override the updated task after compaction.
+    snap = store.state.get('continuity', {}).get('work', {}).get(row['topic'], {})
+    if snap.get('focus') == ident:
+        import continuity
+        clear = {k:'' for k,v in [('progress',progress), ('next_step',next_step), ('blocker',blocker)]
+                 if v is not None and k in snap}
+        if clear:
+            continuity.checkpoint(store, snap['revision'], topic=row['topic'], **clear)
+    return store.mark(row, plan=plan)
+
+
+def complete(store, row, proof):
+    from core import text
+    require(not reasons(store, row), '任务仍受阻，先核对依赖与阻塞')
+    plan = row.get('plan', {}).copy()
+    require(not plan.get('acceptance') or proof, '有验收标准的任务须提供核对依据')
+    if proof is not None:
+        plan.update(proof=text(proof, 240), verified_at=store.now)
+    plan['progress'] = 100
+    return store.mark(row, state='done', plan=plan)
+
+
+def brief(store, row):
+    plan = row.get('plan', {})
+    blocked = reasons(store, row)
+    return {'id':row['id'], 'revision':row['revision'], 'text':row['text'][:100],
+            'priority':plan.get('priority', 3), 'progress':plan.get('progress', 0),
+            'next':plan.get('next', '')[:120], 'blocked':blocked[:3],
+            'check_due':plan.get('check_at', math.inf) <= store.now,
+            'overdue':row.get('due', math.inf) <= store.now,
+            'commitment':plan.get('commitment', '')[:120]}
+
+
+def agenda(store, topic='common'):
+    items = [r for r in store.rows.values() if r['kind'] in ('goal','task')
+             and r['topic'] in ('common', topic)]
+    children = {}
+    for row in items:
+        if 'parent' in row:
+            children.setdefault(row['parent'], []).append(row)
+    active = [r for r in items if store.active(r)]
+    active.sort(key=lambda r: (r.get('due',math.inf) > store.now, -r.get('plan',{}).get('priority',3),
+                               r.get('due',math.inf), r['id']))
+    views = {r['id']:brief(store, r) for r in active}
+    ready, blocked, goals = [], [], []
+    for row in active:
+        summary = views[row['id']]
+        if row['kind'] == 'goal':
+            parts = children.get(row['id'], [])
+            counts = {s:sum(p['state'] == s for p in parts) for s in ('done','pending','cancelled','active')}
+            actionable = [p['id'] for p in parts if p['id'] in views and not views[p['id']]['blocked']]
+            goals.append({**summary, 'children':counts, 'actionable':actionable[:5],
+                          'stalled':not actionable and bool(counts['active'] or counts['pending'])})
+        elif summary['blocked']:
+            blocked.append(summary)
+        else:
+            ready.append(summary)
+    return {'ready':ready[:10], 'blocked':blocked[:10], 'goals':goals[:10],
+            'follow_up':[v for v in views.values() if v['check_due']][:10],
+            'commitments':[v for v in views.values() if v['commitment']][:10], 'scheduled':False}

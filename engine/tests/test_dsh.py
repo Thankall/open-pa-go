@@ -41,10 +41,11 @@ class HostTests(unittest.TestCase):
         env = dict(self.cli.env, DSH_INSTALL_DIR=os.environ['DSH_INSTALL_DIR'])
         script = Path(__file__).resolve().parents[1]/'lab'/'dsh.mjs'
         proc = subprocess.run(['node', script, self.cli.app, Path(sys.executable).resolve(),
-                               self.cli.home/'.config', self.sid], env=env, cwd=self.cli.home,
+                               self.cli.home/'.config', self.sid, task['id']], env=env, cwd=self.cli.home,
                               capture_output=True, text=True, timeout=60)
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn('10 real DSH compactions', proc.stdout)
+        self.assertEqual(self.pa('agenda')['ready'][0]['progress'], 90)
         self.assertFalse(self.pa('resume')['needs_check'])
         self.assertEqual([r['text'] for r in self.pa('review')['pending']], ['我喜欢合成茶'])
 

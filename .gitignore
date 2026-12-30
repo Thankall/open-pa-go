@@ -13,6 +13,7 @@
 !/engine/core.py
 !/engine/continuity.py
 !/engine/recall.py
+!/engine/planning.py
 !/engine/dsh/
 /engine/dsh/*
 !/engine/dsh/bridge.mjs
@@ -32,6 +33,7 @@
 !/engine/tests/test_core.py
 !/engine/tests/test_continuity.py
 !/engine/tests/test_recall.py
+!/engine/tests/test_planning.py
 !/engine/tests/test_dsh.py
 !/engine/tests/test_commands.py
 !/engine/tests/test_mcp.py
@@ -49,3 +51,4 @@
 !/engine/docs/07-身份与连续性.md
 !/engine/docs/08-DSH宿主.md
 !/engine/docs/09-记忆与画像.md
+!/engine/docs/10-长期事务.md
