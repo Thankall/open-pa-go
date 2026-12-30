@@ -89,7 +89,8 @@ def _inspect(root, sid):
     try:
         state = core.load_state(root, sid, strict=True)
         require(set(state) <= {'schema','space_id','records','events','continuity','suppressed',
-                               'corrections','receipts'}, '记录库含不支持的扩展')
+                               'corrections','receipts','pins','declined','chat_hints','shelved'},
+                '记录库含不支持的扩展')
         # Also reject non-finite numbers and escaped lone surrogates that cannot be saved.
         json.dumps(state, ensure_ascii=False, allow_nan=False).encode('utf8')
         require(all(re.fullmatch('[a-f0-9]{64}', k) and type(v) in (int,float) and math.isfinite(v)
@@ -107,6 +108,7 @@ def _inspect(root, sid):
     except (ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError, IndexError):
         raise ValueError('记录库版本、身份、内容或笔记编码校验失败') from None
     return {'schema':state['schema'], 'records':len(state['records']), 'events':len(state['events']),
+            'shelved':len(state.get('shelved',{})),
             'unresolved':sum(v['status'] in ('reserved','unknown') for v in state.get('receipts',{}).values())}
 
 

@@ -83,7 +83,7 @@ def mcp_call(specs, binding, name, args):
         store = topic_view(original,args['topic']) if restriction else original
         if name == 'pa_context':
             topic = args.get('topic', 'common')
-            result = store.context(args['query'], topic, args.get('expand', []),legacy=not restriction)
+            result = store.context(args['query'], topic, args.get('expand', []),legacy=False)
             if args.get('resume'):
                 result['continuity'] = continuity.resume(store, topic)
                 if restriction:
@@ -150,6 +150,12 @@ def parser(selected=None):
         p.add_argument('--topic',default='common',help='当前主题；查询包含公共主题 common')
         return p
     scoped(subs.add_parser('resume', help='只读重建身份、偏好、工作状态和未核对回合'))
+    scoped(subs.add_parser('health',help='只读查看记录库用量、待查数量与交互式降级原因'))
+    p = scoped(subs.add_parser('show',help='显式核对一条同主题记录的当前全文与来源，不查聊天归档'))
+    p.add_argument('ident')
+    p.add_argument('--revision',type=int,help='可选：只在版本与预期相符时返回')
+    subs.add_parser('topics',help='本人主动查找可继续的主题，只列名称和统计，不切换').add_argument(
+        '--offset',type=int,default=0,help='跳过前 N 项，每页 20 项')
     p = scoped(subs.add_parser('pin',help='置顶当前主题内已确认的记忆、画像或知识，恢复时读取最新值'))
     p.add_argument('ident')
     p.add_argument('--revision',type=int,required=True,help='记录当前版本')
@@ -167,7 +173,16 @@ def parser(selected=None):
     p = scoped(subs.add_parser('context',help='只读召回，不消耗意图次数'))
     p.add_argument('--query',required=True)
     p.add_argument('--expand', action='append', default=[], help='宿主提供的补充短语，最多四个')
+    p.add_argument('--structured-only',action='store_true',help='只查结构化记录，不读旧笔记正文')
     scoped(subs.add_parser('organize',help='只读检查本主题的冲突、重复与过期项'))
+    scoped(subs.add_parser('shelf',help='只列本主题搁置记录的元数据')).add_argument('--offset',type=int,default=0)
+    for action,desc in [('shelve','将指定记忆移出模型召回和待审列表，保留库内正文'),
+                        ('unshelve','将搁置记录放回待审，正文将可见；或明确删除')]:
+        p = scoped(subs.add_parser(action,help=desc))
+        p.add_argument('ident')
+        p.add_argument('--revision',type=int,required=True)
+        if action=='unshelve':
+            p.add_argument('--forget',action='store_true',help='直接遗忘这条搁置记录，不重新提案')
     p = subs.add_parser('categorize',help='原地整理记忆候选的类型与键，保留来源，仍待审核')
     p.add_argument('ident')
     p.add_argument('--revision',type=int,required=True)
@@ -185,7 +200,8 @@ def parser(selected=None):
     p.add_argument('target')
     p.add_argument('--revision', type=int, required=True)
     p.add_argument('--remove', action='store_true')
-    scoped(subs.add_parser('review',help='检查到期、目标、候选和重复经验'))
+    scoped(subs.add_parser('review',help='检查到期、目标、候选和重复经验')).add_argument(
+        '--offset',type=int,default=0,help='仅跳过前 N 个待审项，每页 10 个')
     scoped(subs.add_parser('agenda',help='列出可推进任务、阻塞、承诺与回访'))
     scoped(subs.add_parser('briefing',help='查看逾期、今日安排、回访、卡点和关注变化')).add_argument(
         '--zone',required=True,help='用户明确的 IANA 时区，例如 Asia/Shanghai')
@@ -319,20 +335,21 @@ def bridge_request(raw, pinned):
         if obj['phase'] == 'before':
             # Avoid a whole-vault rewrite on a latency-sensitive chat step. A degraded
             # read must not consume reminders, open a turn, or trigger after-learning.
-            path = store.root/'records.json'
-            pending = store.state.get('continuity',{}).get('pending',{}).get(topic,{})
-            full = len(pending) >= continuity.MAX_PENDING
-            if obj.get('interactive') is True and (full or path.exists() and vault.regular(path).st_size >= 1024*1024):
-                return {**store.context(core.text(obj['user']),topic), 'read_only':True,
-                        'reason':'unresolved' if full else 'size',
+            reason = store.interactive_limit(topic) if obj.get('interactive') is True else None
+            if reason:
+                return {**store.context(core.text(obj['user']),topic,legacy=False), 'read_only':True,
+                        'reason':reason,
                         'continuity':continuity.resume(store,topic,exclude_event=event)}
             result = store.event('before', event, query=obj['user'], topic=topic,chat_hints=obj.get('chat_hints'))
             if result.get('duplicate'):
                 result['continuity'] = continuity.resume(store, topic, exclude_event=event)
             return result
         require(obj['outcome'] in ('completed', 'interrupted'), '无效回合结果')
+        pending = store.state.get('continuity',{}).get('pending',{}).get(topic,{})
+        # Never learn from an orphaned end event or after manual reconciliation.
+        admitted = pending.get(core.digest(event))=='open'
         result = store.event('after', event, user=obj['user'], topic=topic, outcome=obj['outcome'],
-                             learn=obj.get('learn') is True)
+                             learn=admitted and obj.get('learn') is True)
         if obj['outcome'] == 'completed' and not result.get('duplicate'):
             result['review_counts'] = {k:len(v) for k,v in store.review(topic).items() if isinstance(v, list)}
         return result
@@ -383,10 +400,15 @@ def execute(cmd, **args):
             if phase == 'before' and result.get('duplicate'):
                 result['continuity'] = continuity.resume(store, args['topic'], exclude_event=args['event_id'])
             return result
-        if cmd in ('identity', 'checkpoint', 'resume', 'reconcile', 'pin'):
+        if cmd in ('identity', 'checkpoint', 'resume', 'reconcile', 'pin', 'topics'):
             return getattr(continuity, cmd)(store, **args)
+        if cmd in ('health','show'):
+            return getattr(store,cmd)(**args)
         if cmd == 'context':
-            return store.context(core.text(args['query']), args['topic'], args['expand'])
+            return store.context(core.text(args['query']), args['topic'], args['expand'],
+                                 legacy=not args.get('structured_only'))
+        if cmd in ('shelve','shelf','unshelve'):
+            return getattr(recall,cmd)(store,**args)
         if cmd == 'resolve':
             return recall.combine(store, **args)
         if cmd == 'categorize':

@@ -8,6 +8,8 @@
 
 记忆支持七类候选、单独标记的推测、同键冲突核对、关联检索、宿主扩展词、时效与重要度。见[画像、知识和纠错](engine/docs/09-记忆与画像.md)。`organize` 只列出问题，不会后台改写资料。
 
+忘了上次的主题名，可在本人私有终端用 `topics` 找回，再 `resume --topic 主题`。想保留某条记忆但暂时不用于回答，可用 `shelve`。它不会删除原文或阻止整库同步。自动召回和 MCP 只查结构化记录；普通 CLI `context` 如需跳过旧笔记，加 `--structured-only`。
+
 用 `agenda` 查看能继续的任务、卡点和到期承诺，`track` 按版本登记依赖、进度、回访时间及验收标准。见[长期事务示例](engine/docs/10-长期事务.md)。回访记录不等于设置了手机提醒。
 
 想知道“今天先做什么”，用 `briefing --zone Asia/Shanghai`（替换为实际时区）。按逾期、待回访、今日安排、阻塞和下一步给出小清单，同时显示关注变化和待审数量。只在你查询时生成，不会每天自动打扰。
@@ -67,12 +69,12 @@ GitHub 模式先用 `gh auth login --hostname github.com --web --git-protocol ht
 
 自建 DSH 宿主可使用[生命周期桥和离线压缩验收](engine/docs/08-DSH宿主.md)。它使用真实 AgentLoop 与压缩服务，需要宿主能核验私有会话；不是已启用的手机全局插件，也不把工作目录当作用户身份。
 
-DSH 嵌入桥默认给每步召回 150 毫秒，超时继续普通聊天。自动学习默认关闭，启用需宿主单独授权和持久化支持。交互式记录库达到 1 MiB 或本主题未核对回合达到上限时只读召回，不学习或消耗提醒次数；不影响显式 CLI 操作。
+DSH 嵌入桥默认给每步召回 150 毫秒，超时继续普通聊天。自动学习默认关闭，启用需宿主单独授权和持久化支持。交互式记录库达到 1 MiB 或本主题未核对回合达到上限时只读召回，不学习或消耗提醒次数；不影响显式 CLI 操作。绑定后用 `health --topic 主题` 查用量和只读原因；需要核对摘要原文时用 `show ID --topic 主题`。
 
 ```sh
 # 绑定后，在个人私有工作区体验
 python3 -I -B pa.py memory add '示例：回答先给结论'
-python3 -I -B pa.py context --query '回答偏好'
+python3 -I -B pa.py context --query '回答偏好' --structured-only
 python3 -I -B pa.py review
 ```
 

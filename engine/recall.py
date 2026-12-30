@@ -57,6 +57,20 @@ def importance(row, now):
 
 
 def validate(state):
+    # Shelved records live outside the retrieval corpus, including its index.
+    # No model-facing path should need to interpret a visibility flag on a hit.
+    shelf = state.get('shelved',{})
+    require(isinstance(shelf,dict),'搁置区格式无效')
+    for ident,row in shelf.items():
+        require(isinstance(row,dict) and ident not in state['records'] and row.get('id')==ident
+                and re.fullmatch('[0-9a-f]{16}',ident) and row.get('kind') in ('memory','profile','knowledge')
+                and row.get('state')=='pending' and type(row.get('revision')) is int and row['revision']>0
+                and isinstance(row.get('text'),str) and isinstance(row.get('topic'),str)
+                and isinstance(row.get('source',''),str) and 'related' not in row
+                and (row['kind']!='profile' or isinstance(row.get('key'),str))
+                and type(row.get('updated')) in (float,int) and math.isfinite(row['updated'])
+                and ('expires' not in row or type(row['expires']) in (float,int) and math.isfinite(row['expires'])),
+                '搁置记录无效')
     for row in state['records'].values():
         if not any(k in row for k in ('importance','category','facet','related','key')):
             continue
@@ -80,13 +94,15 @@ def fingerprint(topic, value):
     return digest(topic + '\0' + norm(value))
 
 
-def suppress(store, row):
+def suppress(store, row, *, remove_duplicates=True):
     if row['kind'] not in ('memory', 'profile', 'knowledge', 'lesson', 'archive'):
         return
     blocked = store.state.setdefault('suppressed', {})
     blocked[fingerprint(row['topic'], row['text'])] = store.now
     if 'key' in row:
         blocked[fingerprint(row['topic'], row['key'] + ': ' + row['text'])] = store.now
+    if not remove_duplicates:
+        return
     for other in store.rows.values():
         if other is not row and other['topic'] == row['topic'] and other['state'] == 'pending' and (
                 other['kind'] == row['kind'] and norm(other['text']) == norm(row['text'])):
@@ -96,6 +112,45 @@ def suppress(store, row):
 def excluded(store, topic, value):
     markers = store.state.get('suppressed', {})
     return bool(markers) and any(fingerprint(t, value) in markers for t in {topic, 'common'})
+
+
+def shelf(store,topic='common',offset=0):
+    """Metadata only, even on the local CLI. A shelf is not a secret store."""
+    require(type(offset) is int and offset>=0,'列表起点不能为负数')
+    rows = [row for row in store.state.get('shelved',{}).values() if row['topic']==topic]
+    rows.sort(key=lambda r:(-r['updated'],r['id']))
+    return {'topic':topic,'total':len(rows),'items':[
+        {k:r[k] for k in ('id','revision','kind','updated')} for r in rows[offset:offset+20]]}
+
+
+def shelve(store,ident,revision,topic='common'):
+    row = store.row(ident,revision)
+    require(row['topic']==topic and row['kind'] in ('memory','profile','knowledge')
+            and row['state'] in ('active','pending'),'只能搁置本主题的记忆、画像或知识')
+    from continuity import invalidate
+    invalidate(store,row,retire=True)
+    suppress(store,row,remove_duplicates=False)
+    detach(store,ident)
+    row.pop('related',None)
+    store.mark(row,state='pending')
+    store.state.setdefault('shelved',{})[ident] = store.rows.pop(ident)
+    store.index = None
+    return {'id':ident,'revision':row['revision'],'state':'shelved','deleted':False}
+
+
+def unshelve(store,ident,revision,topic='common',*,forget=False):
+    shelf = store.state.get('shelved',{})
+    row = shelf.get(ident)
+    require(row and row['topic']==topic and row['revision']==revision,'请核对搁置记录的主题、标识和版本')
+    if forget:
+        del shelf[ident]
+        store.dirty = True
+        return {'forgotten':ident,'scope':'仅此搁置记录，不含其他副本'}
+    require(row.get('expires',math.inf)>store.now,'记录已过期，不能重新提案')
+    store.rows[ident] = shelf.pop(ident)
+    store.mark(row,state='pending')
+    store.index = None
+    return {'id':ident,'revision':row['revision'],'state':'pending','approved':False}
 
 
 def shadowed(store, topic):

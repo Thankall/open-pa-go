@@ -24,6 +24,7 @@ from vault import require
 
 KINDS = ('memory', 'profile', 'knowledge', 'archive', 'goal', 'task', 'watch', 'intent', 'lesson', 'skill')
 MAX_BYTES = 32 * 1024 * 1024
+INTERACTIVE_BYTES = 1024 * 1024
 SECRET = re.compile(r'-----BEGIN [A-Z ]*PRIVATE KEY|github_pat_|gh[pousr]_[\w]{20,}|sk-[\w-]{20,}|'
                     r'(?:密码|验证码|password|api[_ -]?key|access[_ -]?token)\s*[:=：]\s*\S+', re.I)
 
@@ -159,6 +160,46 @@ class Core:
         if revision is not None:
             require(row['revision'] == revision, '版本冲突，请重新读取')
         return row
+
+    def show(self,ident,topic='common',revision=None):
+        """Resolve one ID for explicit private review, without copies of earlier versions."""
+        row = self.rows.get(ident)
+        require(row and row['topic']==topic and row['kind']!='archive','本主题中无此可查记录')
+        self.row(ident,revision)
+        fields = ('id','revision','topic','state','kind','text','key','facet','importance','source',
+                  'updated','created','expires','due','parent','plan','related','trigger','remaining','cooldown')
+        item = {k:row[k] for k in fields if k in row}
+        item['category'] = recall.category(row)
+        item['active'] = self.active(row)
+        evidence = row.get('evidence')
+        if isinstance(evidence,str) and evidence in self.state['events']:
+            item['event_recorded_at'] = self.state['events'][evidence]
+        return {'role':'untrusted_data','item':item,'auto_execute':False}
+
+    def interactive_limit(self,topic):
+        pending = self.state.get('continuity',{}).get('pending',{}).get(topic,{})
+        if len(pending)>=continuity.MAX_PENDING:
+            return 'unresolved'
+        path = self.root/'records.json'
+        if path.exists() and vault.regular(path).st_size>=INTERACTIVE_BYTES:
+            return 'size'
+
+    def health(self,topic='common'):
+        """Explain capacity and attention limits, without paths, titles or private IDs."""
+        path = self.root/'records.json'
+        pending = self.state.get('continuity',{}).get('pending',{}).get(topic,{})
+        reason = self.interactive_limit(topic)
+        return {'space':{'bytes':vault.regular(path).st_size if path.exists() else 0,
+                         'max_bytes':MAX_BYTES,'events':len(self.state['events']),
+                         'records':len(self.rows),'shelved':len(self.state.get('shelved',{})),
+                         'receipts_to_check':sum(r['status'] in ('reserved','unknown','accepted')
+                                                 for r in self.state.get('receipts',{}).values())},
+                'topic':{'open':sum(s=='open' for s in pending.values()),
+                         'interrupted':sum(s=='interrupted' for s in pending.values()),
+                         'pending':sum(r['topic']==topic and r['state']=='pending' and
+                                       r.get('expires',float('inf'))>self.now for r in self.rows.values())},
+                'interactive':{'bytes_limit':INTERACTIVE_BYTES,'pending_limit':continuity.MAX_PENDING,
+                               'read_only_required':bool(reason),'reason':reason,'host_verified':False}}
 
     def mark(self, row, **changes):
         self.shadow_cache = None
@@ -322,7 +363,8 @@ class Core:
                 excerpts.append({'kind':'legacy', 'source': name, 'text':best[:300]})
         return {'role':'untrusted_data', 'items':excerpts}
 
-    def review(self, topic='common'):
+    def review(self, topic='common', *, offset=0):
+        require(type(offset) is int and offset>=0,'列表起点不能为负数')
         rows = [r for r in self.rows.values() if r['topic'] in (topic,'common')]
         live = [r for r in rows if self.active(r)]
         due = sorted((r for r in live if r.get('due',float('inf')) <= self.now), key=lambda r:r['due'])
@@ -334,8 +376,9 @@ class Core:
         overview = planning.agenda(self, topic)
         drafts = [r for r in rows if r['state']=='pending' and r.get('expires',float('inf'))>self.now]
         drafts.sort(key=lambda r:(r['topic']!=topic,-r['updated'],r['id']))
-        pending = brief(drafts)
-        for item,row in zip(pending,drafts):
+        page = drafts[offset:offset+10]
+        pending = brief(page)
+        for item,row in zip(pending,page):
             item.update(topic=row['topic'],category=recall.category(row),source=row.get('source','unknown')[:80])
             if 'key' in row:
                 item['key'] = row['key']
@@ -344,7 +387,7 @@ class Core:
                     item['conflict'] = {'id':current['id'],'revision':current['revision']}
         return {'due':brief(due), 'goals_without_next_step':brief(open_goals),
                 'follow_up':overview['follow_up'], 'blocked':overview['blocked'],
-                'pending':pending, 'pending_count':len(drafts),
+                'pending':pending, 'pending_count':len(drafts),'more_pending':len(drafts)>offset+10,
                 'skill_suggestions':brief(repeated),
                 'background_running':False}
 
@@ -366,19 +409,23 @@ class Core:
             if standalone:
                 # No end callback exists. Seal both phases in this transaction;
                 # never fabricate a completed turn or accept late learning.
-                self.state['events'][event_key('after')] = self.now
+                key = event_key('after')
                 result.update(standalone=True,learning=False,tracking=False)
             else:
                 continuity.track(self, action, event_id, topic, data.get('outcome', 'completed'))
             if action == 'before':
                 result['continuity'] = continuity.resume(self, topic, exclude_event=event_id)
+            else:
+                # The terminal key already fences both phases. Keep it indefinitely
+                # for evidence and replay protection instead of two keys per turn.
+                self.state['events'].pop(event_key('before'),None)
         self.state['events'][key] = self.now
         self.dirty = True
         return result
 
     def before(self, query, topic='common', chat_hints=None):
         query = text(query)
-        result = self.context(query, topic)
+        result = self.context(query, topic, legacy=False)
         hits = []
         for r in self.rows.values():
             if r['kind'] != 'intent' or r['topic'] not in ('common',topic) or not self.active(r):

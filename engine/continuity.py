@@ -229,6 +229,40 @@ def _route(store, focus):
     return route
 
 
+def topics(store,offset=0):
+    """Explicit private CLI directory. Do not pick a topic on the user's behalf."""
+    require(type(offset) is int and offset>=0,'列表起点不能为负数')
+    section = store.state.get('continuity',{})
+    result = {}
+
+    def item(topic):
+        return result.setdefault(topic,{'topic':topic,'tasks':0,'goals':0,'pending':0,
+                                        'needs_check':0,'focus':False,'updated':0})
+
+    for row in store.rows.values():
+        if row['state'] not in ('active','pending') or row.get('expires',math.inf)<=store.now:
+            continue
+        entry = item(row['topic'])
+        entry['updated'] = max(entry['updated'],row['updated'])
+        if row['state']=='pending':
+            entry['pending'] += 1
+        elif row['kind'] in ('goal','task'):
+            entry[row['kind']+'s'] += 1
+    for topic,snap in section.get('work',{}).items():
+        focus = store.rows.get(snap.get('focus'))
+        if focus and not store.active(focus):
+            continue
+        if focus or WORK.keys() & snap.keys():
+            entry = item(topic)
+            entry['focus'] = bool(focus)
+            entry['updated'] = max(entry['updated'],snap['updated'])
+    for topic,pending in section.get('pending',{}).items():
+        if pending:
+            item(topic)['needs_check'] = len(pending)
+    ordered = sorted(result.values(),key=lambda r:(not r['needs_check'],not r['focus'],-r['updated'],r['topic']))
+    return {'role':'untrusted_data','items':ordered[offset:offset+20],'total':len(ordered),'more':len(ordered)>offset+20}
+
+
 def resume(store, topic='common', *, exclude_event=None):
     from core import digest
     from recall import shadowed
