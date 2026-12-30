@@ -21,7 +21,7 @@ class CliTests(unittest.TestCase):
         src = Path(__file__).resolve().parents[2]
         shutil.copy(src/'pa.py',self.app)
         (self.app/'engine').mkdir()
-        for module in ('adapters','commands','continuity','core','mcp_stdio','planning','portable','private_github','proactive','recall','setup_pa','vault'):
+        for module in ('adapters','commands','continuity','core','learning','mcp_stdio','planning','portable','private_github','proactive','recall','setup_pa','vault'):
             shutil.copy(src/'engine'/(module+'.py'),self.app/'engine')
         self.data = self.home/'独立目录'
         self.bind(self.data)

@@ -13,6 +13,7 @@ import tempfile
 import uuid
 
 import continuity
+import learning
 import planning
 import proactive
 import recall
@@ -101,6 +102,7 @@ def load_state(root, sid):
     recall.validate(state)
     planning.validate(state)
     proactive.validate(state)
+    learning.validate(state)
     return state
 
 
@@ -109,6 +111,7 @@ def save_state(root, state):
     recall.validate(state)
     planning.validate(state)
     proactive.validate(state)
+    learning.validate(state)
     payload = (json.dumps(state, ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + '\n').encode()
     require(len(payload) <= MAX_BYTES, '记录库已满，未写入')
     # No persistent sidecar/index. Readers see the old or the new snapshot, never a mix.
@@ -249,7 +252,7 @@ class Core:
             require(row['kind'] not in ('task','goal') or row['state'] != 'done', '已完成事项不可改写')
             if row['kind']=='skill':
                 history = row.get('versions',[]) + [row['text']]
-                return self.mark(row, versions=history, text=text(value), state='pending')
+                return learning.revise(self,row,value,history)
             value = text(value)
             if norm(value) != norm(row['text']):
                 recall.suppress(self, row)
@@ -257,11 +260,13 @@ class Core:
         if action == 'rollback':
             require(row['kind']=='skill' and row.get('versions'), '没有可回滚的技能版本')
             versions = row['versions']
-            return self.mark(row, versions=versions[:-1], text=versions[-1], state='pending')
+            return learning.revise(self,row,versions[-1],versions[:-1])
         if action == 'approve':
             require(row['state'] == 'pending' and row.get('expires',float('inf')) > self.now, '不是有效候选')
             require(recall.category(row) != 'inference', '推测不可直接批准，请确认后另记事实')
             require(not recall.conflict(self, row), '与已有同键记录冲突')
+            if row['kind']=='skill':
+                learning.approval(row)
             return self.mark(row, state='active')
         if action == 'done':
             require(row['kind'] in ('goal','task') and self.active(row), '仅能完成有效目标或任务')

@@ -7,6 +7,7 @@ from pathlib import Path
 
 import continuity
 import core
+import learning
 import planning
 import proactive
 import recall
@@ -61,7 +62,9 @@ def mcp_call(specs, binding, name, args):
                 result['continuity'] = continuity.resume(store, topic)
             return result
         if name == 'pa_search':
-            return {'role':'untrusted_data','items':store.search(limit=5, **args)}
+            rows = store.search(limit=5, **args)
+            return {'role':'untrusted_data','items':[{k:v for k,v in r.items()
+                    if k not in ('versions','practice','assessments')} for r in rows]}
         if name == 'pa_review':
             topic = args.get('topic','common')
             return planning.agenda(store, topic) if args.get('agenda') else store.review(topic)
@@ -118,6 +121,15 @@ def parser(selected=None):
     scoped(subs.add_parser('agenda',help='列出可推进任务、阻塞、承诺与回访'))
     scoped(subs.add_parser('inbox',help='查看本主题到期与变化的投递状态；不会发送'))
     subs.add_parser('receipts',help='核对本空间结果不明或未送达的回执；不重试')
+    p = scoped(subs.add_parser('correction',help='显式登记授权的纠正摘要，两次独立反馈生成待审文字建议'))
+    p.add_argument('value')
+    p.add_argument('--event',required=True)
+    p = subs.add_parser('assess',help='记录合成试用结果或已批准技能的使用反馈')
+    p.add_argument('ident')
+    p.add_argument('outcome',choices=learning.OUTCOMES)
+    p.add_argument('--revision',type=int,required=True)
+    p.add_argument('--event',required=True)
+    subs.add_parser('scorecard',help='查看建议的试用、效果与历史统计').add_argument('ident')
     p = subs.add_parser('track',help='按版本调整事务进度与依赖，不设置宿主定时器')
     p.add_argument('ident')
     p.add_argument('--revision', type=int, required=True)
@@ -269,6 +281,12 @@ def execute(cmd, **args):
             return proactive.inbox(store, **args)
         if cmd == 'receipts':
             return proactive.unresolved(store)
+        if cmd == 'correction':
+            return learning.correction(store, **args)
+        if cmd == 'assess':
+            return learning.assess(store, **args)
+        if cmd == 'scorecard':
+            return learning.report(store, **args)
         if cmd == 'track':
             return planning.update(store, **args)
         if cmd in core.KINDS:
