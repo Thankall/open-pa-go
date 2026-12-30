@@ -78,7 +78,7 @@ def mcp_call(specs, binding, name, args):
 
 def parser(selected=None):
     cli = argparse.ArgumentParser(prog='pa', description='open-pa-go · 本地个人助理内核')
-    cli.add_argument('--version',action='version',version='open-pa-go 0.8.0')
+    cli.add_argument('--version',action='version',version='open-pa-go 0.9.0-dev')
     subs = cli.add_subparsers(dest='cmd', required=True)
     for name,hint in [('init','初始化/绑定外置库'),('sync','预览或保存到私有 GitHub 库'),
                       ('pull','预览或快进更新'),('doctor','查看宿主环境与可用能力')]:
@@ -124,6 +124,13 @@ def parser(selected=None):
     p.add_argument('--query',required=True)
     p.add_argument('--expand', action='append', default=[], help='宿主提供的补充短语，最多四个')
     scoped(subs.add_parser('organize',help='只读检查本主题的冲突、重复与过期项'))
+    p = subs.add_parser('categorize',help='原地整理记忆候选的类型与键，保留来源，仍待审核')
+    p.add_argument('ident')
+    p.add_argument('--revision',type=int,required=True)
+    p.add_argument('--kind',choices=['memory','profile','knowledge'],required=True)
+    p.add_argument('--key',required=True)
+    p.add_argument('--facet',choices=recall.FACETS)
+    p.add_argument('--importance',type=int,choices=range(1,6))
     p = subs.add_parser('resolve',help='按双方版本用同键候选更正旧值')
     p.add_argument('ident')
     p.add_argument('--revision', type=int, required=True)
@@ -138,7 +145,18 @@ def parser(selected=None):
     scoped(subs.add_parser('agenda',help='列出可推进任务、阻塞、承诺与回访'))
     scoped(subs.add_parser('briefing',help='查看逾期、今日安排、回访、卡点和关注变化')).add_argument(
         '--zone',required=True,help='用户明确的 IANA 时区，例如 Asia/Shanghai')
-    scoped(subs.add_parser('inbox',help='查看本主题到期与变化的投递状态；不会发送'))
+    p = scoped(subs.add_parser('inbox',help='查看本主题到期与变化的投递状态；不会发送'))
+    p.add_argument('--muted',action='store_true',help='只看本次已读或暂缓的提醒')
+    p.add_argument('--details',action='store_true',help='另附最多 100 字的标题，仅私有会话使用')
+    p.add_argument('--offset',type=int,default=0,help='跳过前 N 条，每页至多 50 条')
+    p = scoped(subs.add_parser('notice',help='只改变本次提醒的显示与投递资格，不改事务期限或定时器'))
+    p.add_argument('ident')
+    p.add_argument('cause',choices=proactive.CAUSES)
+    p.add_argument('--revision',type=int,required=True)
+    action = p.add_mutually_exclusive_group(required=True)
+    action.add_argument('--seen',action='store_true',help='本次已经知道，不再提示')
+    action.add_argument('--until',help='暂缓到带时区的 ISO 时间')
+    action.add_argument('--restore',action='store_true',help='撤回已读或暂缓，不触发发送')
     subs.add_parser('receipts',help='核对本空间结果不明或未送达的回执；不重试')
     p = scoped(subs.add_parser('correction',help='显式登记授权的纠正摘要，两次独立反馈生成待审文字建议'))
     p.add_argument('value')
@@ -156,10 +174,14 @@ def parser(selected=None):
     p.add_argument('--clear-dependencies', action='store_true')
     p.add_argument('--priority', type=int, help='1 至 5，5 最高')
     p.add_argument('--progress', type=int, help='0 至 99；验收完成请使用 done')
+    p.add_argument('--due',help='调整事务截止时间（带时区）；空串清除，不修改宿主调度')
     for key in ('next-step','blocker','commitment','acceptance','check-at'):
         p.add_argument('--'+key, help='空串清除')
     p.add_argument('--interval', type=int, help='回访间隔秒数，0 为单次')
     p.add_argument('--checked',action='store_true',help='确认已核对本次到期回访')
+    p.add_argument('--focus-in',help='同步把该事务设为指定主题的当前焦点')
+    p.add_argument('--work-revision',type=int,help='交接时需同时提供 resume 返回的 work.revision')
+    p.add_argument('--summary',help='交接时可写入进展摘要，不重复复制下一步和阻塞')
     for kind in core.KINDS:
         if selected is not None and kind != selected:
             continue
@@ -206,28 +228,30 @@ def parser(selected=None):
     hook = subs.add_parser('hook',help='从 stdin 读取真人消息事件 JSON')
     hook.add_argument('phase',choices=['before','after'])
     hook.add_argument('--archive',action='store_true',help='仅已获授权的 after 保存可见消息')
+    hook.add_argument('--standalone',action='store_true',help='仅有输入回调时使用：匹配意图，不跟踪回合或学习')
     subs.add_parser('bridge', help='从 stdin 读取已核验私有宿主的生命周期事件').add_argument(
         '--stream', action='store_true', help='同一私有会话内使用有界 JSON 行，关闭管道即退出')
     return cli
 
 
-def hook_input(phase, archive):
+def hook_input(phase, archive, standalone=False):
     raw = sys.stdin.buffer.read(65537)
     require(len(raw) <= 65536, '事件过大')
-    obj = json.loads(raw)
+    obj = json.loads(raw,object_pairs_hook=vault.unique_fields)
     require(isinstance(obj,dict) and obj.get('source')=='human' and obj.get('private') is True,
             '只接收经宿主判定的个人真人事件')
+    require(not standalone or phase=='before','单次入口不支持 after')
     common = dict(event_id=core.text(obj.get('event'),160), topic=core.text(obj.get('topic','common'),80))
     if phase=='before':
         require(not archive, 'before 不支持归档')
-        return dict(common,query=obj['user'])
+        return dict(common,query=obj['user'],standalone=standalone)
     return dict(common,user=obj['user'],reply=obj.get('reply',''),outcome=obj['outcome'],archive=archive)
 
 
 def bridge_request(raw, pinned):
     """Pinned, bounded transport for trusted local embeddings, not an authorization API."""
     require(len(raw) <= 65536, '事件过大')
-    obj = json.loads(raw)
+    obj = json.loads(raw,object_pairs_hook=vault.unique_fields)
     require(isinstance(obj, dict) and obj.get('private') is True and obj.get('source') == 'human'
             and obj.get('phase') in ('resume', 'before', 'after'), '拒绝未核验事件')
     config = vault.load(vault.config_file())
@@ -318,6 +342,8 @@ def execute(cmd, **args):
             return store.context(core.text(args['query']), args['topic'], args['expand'])
         if cmd == 'resolve':
             return recall.combine(store, **args)
+        if cmd == 'categorize':
+            return recall.categorize(store, **args)
         if cmd == 'relate':
             return recall.link(store, **args)
         if cmd == 'organize':
@@ -330,6 +356,8 @@ def execute(cmd, **args):
             return planning.briefing(store, **args)
         if cmd == 'inbox':
             return proactive.inbox(store, **args)
+        if cmd == 'notice':
+            return proactive.notice(store, **args)
         if cmd == 'receipts':
             return proactive.unresolved(store)
         if cmd == 'correction':

@@ -148,6 +148,7 @@ class Core:
         self.dirty = False
         self.index = None
         self.queried = False
+        self.shadow_cache = None
 
     def active(self, row):
         return row['state'] == 'active' and row.get('expires', float('inf')) > self.now
@@ -160,7 +161,8 @@ class Core:
         return row
 
     def mark(self, row, **changes):
-        if 'text' in changes:
+        self.shadow_cache = None
+        if 'text' in changes or 'key' in changes:
             self.index = None
         if 'text' in changes or changes.get('state') in ('cancelled', 'done'):
             continuity.invalidate(self, row, retire=changes.get('state') in ('cancelled','done'))
@@ -232,6 +234,7 @@ class Core:
                 raise ValueError('同名记录已有值，请按 ID 与版本更正或提交候选')
         row['id'] = uuid.uuid4().hex[:16]
         self.index = None
+        self.shadow_cache = None
         self.rows[row['id']] = row
         self.dirty = True
         return row
@@ -246,6 +249,7 @@ class Core:
             recall.suppress(self, row)
             recall.detach(self, ident)
             self.index = None
+            self.shadow_cache = None
             del self.rows[ident]
             self.dirty = True
             return {'forgotten': ident, 'scope': '当前记录；不含旧聊天、其他记录、Git 历史和备份'}
@@ -278,24 +282,29 @@ class Core:
                 '请先完成或取消子任务')
         if action == 'done':
             return planning.complete(self, row, proof)
+        if row['state']=='pending' and row['kind'] in ('memory','profile','knowledge'):
+            # Explicit rejection stops identical automatic re-proposals. Do not
+            # hide an unrelated approved record or rewrite the original notes.
+            self.state.setdefault('declined',{})[recall.fingerprint(row['topic'],row['text'])] = self.now
         return self.mark(row, state='cancelled')
 
     def search(self, query='', kind=None, topic='common', limit=10, state='active', expand=()):
         return recall.search(self, query, kind, topic, limit, state, expand)
 
     def context(self, query, topic='common', expand=()):
+        hidden, hidden_lines = recall.shadowed(self,topic)
         matches = self.search(query, topic=topic, limit=4, expand=expand)
         if matches and len(matches) < 4:
             for ident in matches[0].get('related', []):
                 related = self.rows[ident]
-                if (related not in matches and self.active(related) and related['topic'] == matches[0]['topic']
+                if (ident not in hidden and related not in matches and self.active(related) and related['topic'] == matches[0]['topic']
                         and related['kind'] in recall.RECALLABLE):
                     matches.append(related)
                     break
         for profile in self.search(kind='profile', topic=topic, limit=2):
             if profile not in matches:
                 matches.append(profile)
-        excerpts = [{'id':r['id'], 'kind':r['kind'], 'revision':r['revision'],
+        excerpts = [{'id':r['id'], 'kind':r['kind'], 'revision':r['revision'], 'topic':r['topic'],
                      'category':recall.category(r), 'source':r.get('source','unknown')[:80],
                      'updated':r['updated'],
                      'text':((r['key'] + ': ' if 'key' in r else '') + r['text'])[:300]} for r in matches[:4]]
@@ -306,6 +315,7 @@ class Core:
             with (self.root / name).open(encoding='utf8') as stream:
                 lines = stream.read(65536).splitlines()
             best = max((s for s in lines if s.strip() and not s.startswith('#') and not SECRET.search(s)
+                        and (not hidden_lines or norm(s) not in hidden_lines)
                         and not recall.excluded(self, topic, s)),
                        key=lambda s: relevance(query, s), default='')
             if relevance(query, best):
@@ -316,20 +326,32 @@ class Core:
         rows = [r for r in self.rows.values() if r['topic'] in (topic,'common')]
         live = [r for r in rows if self.active(r)]
         due = sorted((r for r in live if r.get('due',float('inf')) <= self.now), key=lambda r:r['due'])
-        open_goals = [r for r in live if r['kind']=='goal' and not any(c.get('parent')==r['id'] for c in live)]
+        parents = {r['parent'] for r in live if 'parent' in r}
+        open_goals = [r for r in live if r['kind']=='goal' and r['id'] not in parents]
         repeated = [r for r in live if r['kind']=='lesson' and r.get('observations',1)>=2]
         def brief(items):
             return [{'id':r['id'], 'revision':r['revision'], 'kind':r['kind'], 'text':r['text'][:180]} for r in items[:10]]
         overview = planning.agenda(self, topic)
+        drafts = [r for r in rows if r['state']=='pending' and r.get('expires',float('inf'))>self.now]
+        drafts.sort(key=lambda r:(r['topic']!=topic,-r['updated'],r['id']))
+        pending = brief(drafts)
+        for item,row in zip(pending,drafts):
+            item.update(topic=row['topic'],category=recall.category(row),source=row.get('source','unknown')[:80])
+            if 'key' in row:
+                item['key'] = row['key']
+                current = recall.conflict(self,row)
+                if current:
+                    item['conflict'] = {'id':current['id'],'revision':current['revision']}
         return {'due':brief(due), 'goals_without_next_step':brief(open_goals),
                 'follow_up':overview['follow_up'], 'blocked':overview['blocked'],
-                'pending':brief([r for r in rows if r['state']=='pending' and r.get('expires',float('inf'))>self.now]),
+                'pending':pending, 'pending_count':len(drafts),
                 'skill_suggestions':brief(repeated),
                 'background_running':False}
 
-    def event(self, action, event_id, **data):
+    def event(self, action, event_id, *, standalone=False, **data):
         # One transaction records both the effect and its deduplication key.
         require(action in ('before','after','observe'), '不支持此类事件')
+        require(type(standalone) is bool and (not standalone or action=='before'), '单次入口仅支持真人输入')
         topic = data.get('topic', 'common')
         event_id = text(event_id, 160)
         def event_key(phase):
@@ -341,7 +363,13 @@ class Core:
             data['evidence'] = key
         result = getattr(self, action)(**data)
         if action in ('before', 'after'):
-            continuity.track(self, action, event_id, topic, data.get('outcome', 'completed'))
+            if standalone:
+                # No end callback exists. Seal both phases in this transaction;
+                # never fabricate a completed turn or accept late learning.
+                self.state['events'][event_key('after')] = self.now
+                result.update(standalone=True,learning=False,tracking=False)
+            else:
+                continuity.track(self, action, event_id, topic, data.get('outcome', 'completed'))
             if action == 'before':
                 result['continuity'] = continuity.resume(self, topic, exclude_event=event_id)
         self.state['events'][key] = self.now
@@ -373,8 +401,10 @@ class Core:
             entry = '用户：' + user + '\n助理：' + text(reply)
             created.append(self.add('archive', entry, topic=topic, source='hook:opt-in', evidence=evidence)['id'])
         category = recall.classify(user)
-        if category and not recall.excluded(self, topic, user) and not any(
-                self.active(r) and r['topic'] == topic and r['kind'] in ('profile', 'memory')
+        declined = self.state.get('declined',{})
+        if category and recall.fingerprint(topic,user) not in declined and not recall.excluded(self, topic, user) and not any(
+                r['state'] in ('active','pending') and r.get('expires',float('inf'))>self.now
+                and r['topic'] == topic and r['kind'] in ('profile','memory','knowledge')
                 and norm(r['text']) == norm(user) for r in self.rows.values()):
             created.append(self.add('memory', user, topic=topic, source='hook:candidate',
                                     category=category, candidate=True, evidence=evidence)['id'])

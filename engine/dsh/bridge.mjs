@@ -86,9 +86,9 @@ function contextMessage(result) {
   }
   // Keep identity and live focus even if optional context exceeds the budget.
   for (const [key, entries] of [['reminders', result.reminders], ['pinned', result.continuity.pinned],
-    ['preferences', preferences], ['open_tasks', open_tasks], ['items', result.items]]) {
+    ['route', result.continuity.route], ['preferences', preferences], ['open_tasks', open_tasks], ['items', result.items]]) {
     for (const item of entries ?? []) {
-      if (item.id && (item.id === focus?.id || ['pinned','preferences','open_tasks','items'].some(k =>
+      if (item.id && (item.id === focus?.id || ['pinned','route','preferences','open_tasks','items'].some(k =>
         data[k]?.some(v => v.id === item.id)))) continue
       (data[key] ??= []).push(item)
       if (size() > 4096) {

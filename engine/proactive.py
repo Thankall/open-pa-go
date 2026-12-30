@@ -24,10 +24,21 @@ def intent_match(trigger, query):
 
 
 STATES = ('reserved', 'unknown', 'accepted', 'delivered', 'failed', 'revoked')
+CAUSES = ('due','follow_up','changed')
 
 
 def validate(state):
     for row in state['records'].values():
+        if 'notices' in row:
+            choices = row['notices']
+            allowed = {'changed'} if row['kind']=='watch' else {'due','follow_up'}
+            require(row['kind'] in ('watch','task','goal') and isinstance(choices,dict)
+                    and choices.keys() <= allowed, '提醒处理范围无效')
+            for choice in choices.values():
+                require(isinstance(choice,dict) and set(choice)=={'key','until'}
+                        and isinstance(choice['key'],str) and re.fullmatch('[0-9a-f]{64}',choice['key'])
+                        and (choice['until'] is None or type(choice['until']) in (int,float)
+                             and math.isfinite(choice['until'])), '提醒处理记录无效')
         if row['kind'] == 'watch' and 'change' in row:
             require(type(row['change']) is int and row['change'] > 0 and all(
                     isinstance(row.get(k),str) and re.fullmatch('[0-9a-f]{64}',row[k])
@@ -41,7 +52,7 @@ def validate(state):
                 '投递回执格式错误')
 
 
-def offers(store, topic, *, future=False):
+def offers(store, topic, *, future=False, muted=False):
     from core import digest
     for row in store.rows.values():
         if row['topic'] != topic or not store.active(row):
@@ -58,14 +69,57 @@ def offers(store, topic, *, future=False):
         for cause, occurrence, priority in causes:
             # Neither editing a title nor repeated polling creates a new occurrence.
             key = digest(f"{store.state['space_id']}:{row['id']}:{cause}:{occurrence}")
-            yield {'key':key, 'id':row['id'], 'revision':row['revision'], 'cause':cause,
-                   'occurrence':occurrence, 'priority':priority,
-                   'status':store.state.get('receipts',{}).get(key,{}).get('status','pending')}
+            item = {'key':key, 'id':row['id'], 'revision':row['revision'], 'cause':cause,
+                    'occurrence':occurrence, 'priority':priority,
+                    'status':store.state.get('receipts',{}).get(key,{}).get('status','pending')}
+            # Only the exact occurrence can be silenced. A new version change or
+            # the next periodic follow-up is a different event, even on the same row.
+            choice = row.get('notices',{}).get(cause)
+            if choice and choice['key']==key and item['status']=='pending':
+                until = choice['until']
+                if until is None or until > store.now:
+                    if muted:
+                        yield {**item,'status':'seen' if until is None else 'deferred','until':until}
+                    elif future and until is not None:
+                        yield {**item,'not_before':until}
+                    continue
+            if not muted:
+                yield item
 
 
-def inbox(store, topic='common'):
-    result = sorted(offers(store, topic),key=lambda x:(x['status'] != 'pending', -x['priority'],x['key']))
-    return {'items':result[:50], 'more':len(result)>50, 'scheduled':False, 'can_send':False}
+def inbox(store, topic='common', *, muted=False, details=False, offset=0):
+    require(type(offset) is int and offset >= 0, '列表起点不能为负数')
+    result = sorted(offers(store, topic, muted=muted),key=lambda x:(x['status'] != 'pending', -x['priority'],x['key']))
+    page = result[offset:offset+50]
+    if details:
+        page = [{**item,'title':store.rows[item['id']]['text'][:100]} for item in page]
+    return {'items':page, 'more':len(result)>offset+50, 'scheduled':False, 'can_send':False}
+
+
+def notice(store, ident, cause, revision, topic='common', *, seen=False, until=None, restore=False):
+    """Change local attention only. Never touch delivery receipts, deadlines or permissions."""
+    from core import timestamp
+    require(cause in CAUSES and sum((seen,until is not None,restore))==1, '请选择一种提醒处理方式')
+    row = store.row(ident,revision)
+    require(row['topic']==topic and store.active(row),'当前主题没有对应的有效事项')
+    item = next((i for muted in (False,True) for i in offers(store,topic,muted=muted)
+                 if i['id']==ident and i['cause']==cause),None)
+    require(item and item['status'] in ('pending','seen','deferred'), '只可处理已到期、未尝试投递的提醒')
+    choices = row.get('notices',{}).copy()
+    if restore:
+        require(item['status'] in ('seen','deferred'), '提醒未隐藏或暂缓已结束')
+        del choices[cause]
+        status = 'pending'
+    else:
+        resume_at = None if seen else timestamp(until)
+        require(seen or store.now < resume_at < row.get('expires',math.inf), '稍后时间须在当前时间之后、失效之前')
+        choice = {'key':item['key'],'until':resume_at}
+        require(choices.get(cause)!=choice,'没有变更')
+        choices[cause] = choice
+        status = 'seen' if seen else 'deferred'
+    store.mark(row,notices=choices)
+    return {'id':ident,'revision':row['revision'],'cause':cause,'status':status,
+            'until':choices.get(cause,{}).get('until'),'schedule_changed':False,'sent':False}
 
 
 def unresolved(store):
@@ -127,7 +181,8 @@ def next_wake(store, policy, authorized_ids, *, cause=None):
                if item['id'] in authorized_ids and item['status']=='pending' and item['priority'] >= policy.minimum
                and (cause is None or item['cause'] == cause))
     def when(item):
-        return max(earliest,item['occurrence']) if item['cause'] != 'changed' else earliest
+        base = max(earliest,item['occurrence']) if item['cause'] != 'changed' else earliest
+        return max(base,item.get('not_before',base))
     for item in sorted(pending,key=when):
         at = max(when(item), quiet_until)
         if at >= best:
@@ -158,7 +213,7 @@ class Wake:
 
 def plan_wake(store, policy, ident, cause):
     """Scope one advisory wake to the authorized occurrence, not every cause of a task."""
-    require(cause in ('changed','due','follow_up'), '需要指定单项触发原因')
+    require(cause in CAUSES, '需要指定单项触发原因')
     at = next_wake(store,policy,{ident},cause=cause)
     if at is None:
         return None

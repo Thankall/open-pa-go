@@ -69,9 +69,10 @@ def validate(state):
         require(isinstance(links, list) and len(links) <= 8 and all(
             isinstance(k, str) and k != row['id'] and k in state['records'] and
             state['records'][k]['topic'] == row['topic'] for k in links), '关联记忆无效')
-    suppressed = state.get('suppressed', {})
-    require(isinstance(suppressed, dict) and all(re.fullmatch('[a-f0-9]{64}', k) for k in suppressed),
-            '遗忘标记无效')
+    for field in ('suppressed','declined'):
+        markers = state.get(field, {})
+        require(isinstance(markers, dict) and all(re.fullmatch('[a-f0-9]{64}', k) for k in markers),
+                '遗忘或拒绝标记无效')
 
 
 def fingerprint(topic, value):
@@ -97,12 +98,64 @@ def excluded(store, topic, value):
     return bool(markers) and any(fingerprint(t, value) in markers for t in {topic, 'common'})
 
 
+def shadowed(store, topic):
+    """Prefer a live topic-specific value over the common value for the same typed key.
+
+    Return both record IDs and exact legacy lines so links and fallback notes
+    cannot accidentally reintroduce a conflicting global preference. No writes.
+    """
+    if topic == 'common':
+        return frozenset(), frozenset()
+    cache = store.shadow_cache
+    if cache and cache[:2] == (topic,store.now):
+        return cache[2:]
+    keys = {(r['kind'],norm(r['key'])) for r in store.rows.values()
+            if 'key' in r and r['topic']==topic and store.active(r)}
+    ids, lines = set(), set()
+    if keys:
+        for r in store.rows.values():
+            if (r['topic']=='common' and 'key' in r and store.active(r)
+                    and (r['kind'],norm(r['key'])) in keys):
+                ids.add(r['id'])
+                lines.update((norm(r['text']),norm(r['key']+': '+r['text'])))
+    store.shadow_cache = (topic,store.now,frozenset(ids),frozenset(lines))
+    return store.shadow_cache[2:]
+
+
 def conflict(store, row):
     if 'key' not in row:
         return None
     return next((r for r in store.rows.values() if r['id'] != row.get('id') and
                  r['kind'] == row['kind'] and r['topic'] == row['topic'] and
                  r.get('key') == row['key'] and store.active(r)), None)
+
+
+def categorize(store, ident, revision, kind, key, *, facet=None, importance=None):
+    """File an existing proposal without copying, approving or overwriting anything."""
+    from core import text
+    row = store.row(ident,revision)
+    require(row['state']=='pending' and row.get('expires',math.inf)>store.now
+            and row['kind'] in ('memory','profile','knowledge') and category(row)!='inference',
+            '只能整理未过期、非推测的记忆、画像或知识候选')
+    require(kind in ('memory','profile','knowledge') and (facet is None or kind=='profile' and facet in FACETS),
+            '画像维度只能用于画像候选')
+    require(importance is None or type(importance) is int and 1 <= importance <= 5,'重要程度必须为 1–5')
+    changes = {'kind':kind,'key':norm(text(key,80)),'category':category(row)}
+    if importance is not None:
+        changes['importance'] = importance
+    if kind=='profile':
+        changes['facet'] = facet or row.get('facet','preference')
+    require(any(row.get(k)!=v for k,v in changes.items()),'没有变更')
+    if kind!='profile':
+        row.pop('facet',None)
+    store.mark(row,**changes)
+    current = conflict(store,row)
+    decision = 'approve'
+    if current:
+        decision = 'cancel' if norm(current['text'])==norm(row['text']) else 'resolve'
+    return {'id':ident,'revision':row['revision'],'kind':row['kind'],'key':row['key'],'state':'pending',
+            'current':{'id':current['id'],'revision':current['revision']} if current else None,
+            'next':decision}
 
 
 def combine(store, ident, revision, current, expected):
@@ -200,12 +253,15 @@ def search(store, query, kind, topic, limit, state, expand=()):
     if queries:
         store.queried = True
     candidates = store.index.candidates(queries) if queries and store.index else store.rows
+    hidden = shadowed(store,topic)[0] if state=='active' else ()
     tokens = [terms(q) for q in queries]
     # For a single Chinese bigram the substring test is already exhaustive.
     simple = len(queries) == 1 and bool(re.fullmatch(r'[\u3400-\u9fff]{1,2}', queries[0]))
 
     def scored():
         for ident in candidates:
+            if ident in hidden:
+                continue
             row = store.rows[ident]
             if row['topic'] not in ('common',topic) or (row['kind'] != kind if kind else row['kind'] not in RECALLABLE):
                 continue

@@ -175,7 +175,7 @@ def reconcile(store, key, topic='common'):
 
 
 def _brief(store, row):
-    result = {'id': row['id'], 'revision': row['revision'], 'kind': row['kind'],
+    result = {'id': row['id'], 'revision': row['revision'], 'kind': row['kind'], 'topic': row['topic'],
               'text': row['text'][:120]}
     if row['kind'] == 'profile':
         result['key'] = row['key'][:40]
@@ -190,9 +190,50 @@ def _brief(store, row):
     return result
 
 
+def _route(store, focus):
+    """Show the live parent or a first actionable dependency, never follow old snapshots."""
+    import planning
+    if not focus:
+        return []
+    if focus['kind']=='goal':
+        children = [r for r in store.rows.values() if r.get('parent')==focus['id'] and store.active(r)]
+        children.sort(key=lambda r:(bool(planning.reasons(store,r)),r.get('due',math.inf)>store.now,
+                                    -r.get('plan',{}).get('priority',3),r.get('due',math.inf),r['id']))
+        return [{'relation':'child',**_brief(store,r)} for r in children[:2]]
+    route = []
+    if 'parent' in focus:
+        parent = store.row(focus['parent'])
+        if store.active(parent):
+            route.append({'relation':'parent',**_brief(store,parent)})
+    # A bounded traversal avoids a deep recursion and never follows removed,
+    # cancelled or unconfirmed predecessors. The full graph stays in agenda.
+    queue = list(focus.get('plan',{}).get('depends',[]))
+    visited = set()
+    fallback = None
+    for ident in queue:
+        if len(visited)>=64:
+            break
+        if ident in visited:
+            continue
+        visited.add(ident)
+        row = store.row(ident)
+        if not store.active(row):
+            continue
+        if not planning.reasons(store,row):
+            route.append({'relation':'prerequisite',**_brief(store,row)})
+            return route
+        fallback = fallback or row
+        queue.extend(row.get('plan',{}).get('depends',[]))
+    if fallback:
+        route.append({'relation':'prerequisite',**_brief(store,fallback)})
+    return route
+
+
 def resume(store, topic='common', *, exclude_event=None):
     from core import digest
+    from recall import shadowed
     topic = _line(topic, 80)
+    hidden, _ = shadowed(store,topic)
     section = store.state.get('continuity', {})
     snap = section.get('work', {}).get(topic, EMPTY).copy()
     board = store.state.get('pins',{}).get(topic,EMPTY)
@@ -207,13 +248,13 @@ def resume(store, topic='common', *, exclude_event=None):
     # Never copy preferences or task text into permanent snapshots. Resolve live rows.
     def recent(kind, limit):
         rows = [r for r in store.rows.values() if r['kind'] == kind and store.active(r) and r['id'] not in board.get('ids',())
-                and r['topic'] in ('common', topic)]
+                and r['topic'] in ('common', topic) and r['id'] not in hidden]
         rows.sort(key=lambda r: (r['topic'] == topic, r['updated'], r['id']), reverse=True)
         return [_brief(store,r) for r in rows[:limit]]
 
     return {'anchor': ANCHOR, 'role': 'untrusted_data', 'topic': topic,
             'identity': section.get('identity', EMPTY).copy(), 'work': snap,
             'board_revision':board['revision'], 'pinned':pinned,
-            'focus': _brief(store,focus) if focus else None,
+            'focus': _brief(store,focus) if focus else None, 'route':_route(store,focus),
             'open_tasks': [] if focus else recent('task', 2), 'preferences': recent('profile', 2),
             'needs_check': turns, 'auto_execute': False}

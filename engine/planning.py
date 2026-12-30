@@ -70,10 +70,15 @@ def reasons(store, row):
 
 def update(store, ident, revision, *, depends=None, clear_dependencies=False, priority=None,
            progress=None, blocker=None, next_step=None, commitment=None, acceptance=None,
-           check_at=None, interval=None, checked=False):
+           check_at=None, interval=None, checked=False, focus_in=None, work_revision=None, summary=None, due=None):
     from core import text, timestamp
+    import continuity
     row = store.row(ident, revision)
     require(row['kind'] in ('task','goal') and store.active(row), '仅可跟踪有效事务')
+    handing_off = work_revision is not None
+    require(handing_off == (focus_in is not None) and (summary is None or handing_off),
+            '交接须同时指定 --focus-in 和 --work-revision')
+    require(not handing_off or focus_in == row['topic'], '交接主题须与事项完全一致')
     plan = row.get('plan', {}).copy()
     require(not (clear_dependencies and depends is not None), '不能同时设置和清除依赖')
     if depends is not None or clear_dependencies:
@@ -101,7 +106,11 @@ def update(store, ident, revision, *, depends=None, clear_dependencies=False, pr
         every = plan.get('interval', 0)
         if every:
             plan['check_at'] = previous + ((store.now - previous) // every + 1) * every
-    require(plan != row.get('plan', {}), '没有变更')
+    new_due = row.get('due') if due is None else (timestamp(due) if due != '' else None)
+    if due is not None and new_due is not None:
+        require(new_due < row.get('expires',math.inf), '截止时间必须早于事项失效时间')
+    changed = plan != row.get('plan', {}) or new_due != row.get('due')
+    require(changed or handing_off, '没有变更')
     # Validate the proposed graph before touching the live row, even for in-process callers.
     trial = dict(row, plan=plan)
     validate({'records': {**store.rows, ident:trial}})
@@ -109,13 +118,27 @@ def update(store, ident, revision, *, depends=None, clear_dependencies=False, pr
         require(not reasons(store, trial), '受阻任务不能上调进度')
     # A stale checkpoint must not override the updated task after compaction.
     snap = store.state.get('continuity', {}).get('work', {}).get(row['topic'], {})
-    if snap.get('focus') == ident:
-        import continuity
-        clear = {k:'' for k,v in [('progress',progress), ('next_step',next_step), ('blocker',blocker)]
-                 if v is not None and k in snap}
-        if clear:
-            continuity.checkpoint(store, snap['revision'], topic=row['topic'], **clear)
-    return store.mark(row, plan=plan)
+    clear = {k:'' for k,v in [('progress',progress), ('next_step',next_step), ('blocker',blocker)]
+             if v is not None and k in snap}
+    def save():
+        if new_due is None:
+            row.pop('due',None)
+        else:
+            row['due'] = new_due
+        return store.mark(row,plan=plan)
+
+    if handing_off:
+        if summary is not None:
+            clear['progress'] = summary
+        # Check both versions before mutating the row. If focus changes,
+        # checkpoint discards the previous task's text rather than carrying it over.
+        work = continuity.checkpoint(store,work_revision,topic=focus_in,focus=ident,**clear)
+        if changed:
+            save()
+        return {'item':brief(store,row),'work':work,'scheduled':False,'auto_execute':False}
+    if snap.get('focus') == ident and clear:
+        continuity.checkpoint(store, snap['revision'], topic=row['topic'], **clear)
+    return save()
 
 
 def complete(store, row, proof):
@@ -133,6 +156,7 @@ def brief(store, row):
     plan = row.get('plan', {})
     blocked = reasons(store, row)
     return {'id':row['id'], 'revision':row['revision'], 'text':row['text'][:100],
+            'topic':row['topic'],'due':row.get('due'),'check_at':plan.get('check_at'),
             'priority':plan.get('priority', 3), 'progress':plan.get('progress', 0),
             'next':plan.get('next', '')[:120], 'blocked':blocked[:3],
             'check_due':plan.get('check_at', math.inf) <= store.now,
