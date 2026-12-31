@@ -13,8 +13,10 @@ sys.path.insert(0,str(Path(__file__).resolve().parent))
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 import test_commands
 import core
+import native_schedule
 import planning
 import proactive
+import reflection
 import vault
 
 
@@ -44,7 +46,48 @@ class ScheduleTests(unittest.TestCase):
             self.sent.append(item)
             return 'accepted'
         return proactive.dispatch_wake(self.binding,self.plan,self.policy,
-                                       lambda plan:allow and plan == self.plan,send,now=now)
+                                        lambda plan:allow and plan == self.plan,send,now=now)
+
+    def test_reflect_without_todos_and_respect_feedback(self):
+        at = int(self.plan.at_ms/1000)
+        ref = 'f'*24
+        sources = ['profile','discussion']
+        state = dict(status='registered',topic='demo',zone='UTC',first=at,at=['08:00'],ref=ref,
+                     include=sources,request={'title':reflection.TITLE,'prompt':reflection.prompt(ref,sources)})
+        with core.transaction(now=self.now) as db:
+            db.add('memory','合成试印想法',topic='demo',category='idea')
+            db.add('memory','未审核',topic='demo',category='decision',candidate=True)
+            db.add('profile','小批量试印',key='方式',topic='demo')
+            db.add('goal','未授权类别',topic='demo')
+            db.add('profile','公共偏好',key='单位')
+        path = self.cli.data/'records.json'
+        original = path.read_bytes()
+        first = native_schedule._check(self.binding,state,at)
+        self.assertEqual(first['status'],'reflect')
+        self.assertFalse(first['counts'])
+        self.assertEqual(first['primary']['summary'],'合成试印想法')
+        self.assertEqual([r['summary'] for r in first['context']],['小批量试印'])
+        self.assertNotIn('试印',str(state))
+        self.assertEqual(native_schedule._check(self.binding,state,at)['status'],'skip')
+        reflection.feedback(state,first['ticket'],'later',at)
+        self.assertEqual(native_schedule._check(self.binding,state,at+86400)['status'],'quiet')
+        again = native_schedule._check(self.binding,state,at+7*86400)
+        self.assertNotEqual(again['ticket'],first['ticket'])
+        reflection.feedback(state,again['ticket'],'dismiss',at+7*86400)
+        self.assertEqual(native_schedule._check(self.binding,state,at+15*86400)['status'],'quiet')
+        self.assertEqual(path.read_bytes(),original)
+
+    def test_counts_plan_does_not_grant_reflection(self):
+        cli = self.cli
+        plan = ('init','schedule','plan','--host','dsh-go','--zone','UTC','--at','09:00')
+        preview = cli.invoke(*plan,workspace=True)
+        cli.invoke(*plan,'--reflect',workspace=True,ok=False)
+        extended = (*plan,'--reflect','--include','goal')
+        cli.invoke(*extended,'--confirm',preview['confirm'],workspace=True,ok=False)
+        proposal = cli.invoke(*extended,workspace=True)
+        self.assertIn('schedule reflect',proposal['request']['prompt'])
+        self.assertNotIn('合成私密',str(proposal))
+        self.assertEqual(cli.invoke('schedule','status')['status'],'off')
 
     def test_recheck_before_dispatch(self):
         at = self.plan.at_ms / 1000

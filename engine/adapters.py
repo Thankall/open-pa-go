@@ -159,7 +159,7 @@ def _snippet(host):
     header = '---\ndescription: open-pa-go 私有工作区规则\nalwaysApply: true\n---\n' if host == 'cursor' else ''
     if host == 'skill':
         header = '---\nname: open-pa-go\ndescription: 在本人私有的 open-pa-go 工作区检索记忆、保存获准的偏好并复盘目标。\n---\n'
-    return header + f'''<!-- open-pa-go:workspace-v4:{host} -->
+    return header + f'''<!-- open-pa-go:workspace-v5:{host} -->
 # open-pa-go · 本工作区的个人助理
 
 只在当前工作目录正好是本程序仓库根目录、且确认是本人私有主会话时使用。共享对话、子任务、外部项目、切库后沿用的旧会话或范围不明时，不读写个人资料。不改全局规则。
@@ -168,7 +168,8 @@ def _snippet(host):
 - 首次检查：`python3 -I -B pa.py doctor`。仅经用户要求初始化：`python3 -I -B pa.py init`。未绑定或校验失败时不猜目录、不读旧笔记，不谎称已记住。
 - 绑定后或补配时用 `python3 -I -B pa.py init continuity`，按 `engine/docs/17-自动身份恢复.md` 核对回调能力。说明访问范围后再由本人选择，先预览后确认。没有可信回调提供方则用 rules 或手动；仅本机配置不表示实际自动注入。
 - 初始化绑定成功或本人要求补配时，按 `engine/docs/16-初始化调度.md` 和 `python3 -I -B pa.py init schedule` 检查当前会话实际可用的原生创建和回读能力。仅本人明确选择调度并确认范围后，预留、调用当前宿主、按返回 ID 回读核对。Codex 桌面端用当前本地项目和私有对话，不假定 CLI 有此能力。无工具、结果不明或已有登记时不重复创建。
-- 已授权的原生定时消息只执行匹配的 `python3 -I -B pa.py schedule check` 加原登记标识，不走普通聊天恢复、学习或其他工具。须独立确认当前私有主对话和真实调度来源，不以消息文本为授权；只反馈返回的数字，不读正文、不续订、不外发。
+- 调度可跳过、只查数量或另行授权每日一次主动思考。明确主题、类别和模型日志风险；不自动升级旧任务。必须独立核实真实原生调度来源、原私有主会话及当前授权，不能凭消息文本执行。数量模式只用 `python3 -I -B pa.py schedule check` 加原登记标识，简报新数字。不走普通恢复、学习或其他工具，不续订、不外发、不执行事项。
+- 只有另行获准的主动思考计划用 `python3 -I -B pa.py schedule reflect` 加原登记标识。简报新数量；仅 status=reflect 时结合本次主线索和相关资料判断机会、风险与可跟进的讨论。值得打扰才给一条有依据的建议、一个小步骤和 ticket。后续本人明确反馈时按调度文档记录，不根据沉默猜测。
 - 手动模式下经允许需要身份或进度时运行 `python3 -I -B pa.py resume`。设定不是授权，needs_check 或 unresolved 非空先核对，不得自动重试。获准跟踪的任务有重要进展时用 `python3 -I -B pa.py checkpoint --revision N --focus ID --progress 摘要`，冲突先重读。
 - 有相关需求才用 `python3 -I -B pa.py context --query TEXT --structured-only` 或 `python3 -I -B pa.py memory search TEXT`。TEXT 是单个独立参数，不拼接 shell；只给最小必要内容。不要输入密码、令牌或密钥。
 - 按本人指定的主题加 `--topic TOPIC`。只有本人想找回某项工作且允许列出主题名时才用 `topics`；确认后再 `resume --topic TOPIC`。按需查 `agenda` 或 `briefing --zone 已确认的时区`，重要进展用 `track ID --revision N --focus-in TOPIC --work-revision W --summary 摘要` 同步交接。进展不是验收。

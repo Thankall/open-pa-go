@@ -13,6 +13,7 @@
 !/engine/core.py
 !/engine/continuity.py
 !/engine/recovery.py
+!/engine/reflection.py
 !/engine/recall.py
 !/engine/planning.py
 !/engine/proactive.py
