@@ -137,6 +137,86 @@ class ScheduleTests(unittest.TestCase):
         self.assertNotIn('Public award',str(saved))
         self.assertNotIn('private paper goal',str(saved))
 
+    def _auto_plan(self):
+        cli = self.cli
+        plan = ('init','schedule','plan','--host','dsh-go','--zone','UTC','--at','09:00',
+                '--topic','demo','--reflect','--include','web','--auto-web')
+        cli.invoke(*plan,workspace=True,ok=False)
+        args = (*plan,'--include','goal')
+        cli.invoke(*args,'--web-query','open projects','--site','example.org',workspace=True,ok=False)
+        preview = cli.invoke(*args,workspace=True)
+        self.assertEqual(preview['mode'],'think')
+        self.assertNotIn('queries',preview)
+        self.assertIn('schedule think',preview['request']['prompt'])
+        cli.invoke(*args,'--confirm',preview['confirm'],workspace=True)
+        state = native_schedule._load()
+        state.update(status='registered',id='offline')
+        native_schedule._save(state,state['scope'])
+        return state['first'],state['ref']
+
+    def test_autonomous_research_is_optional_and_scoped(self):
+        at,ref = self._auto_plan()
+        with core.transaction(now=at-1) as db:
+            db.add('goal','合成私有试印项目',topic='demo')
+            db.add('goal','不在本主题内')
+        calls = []
+        url = 'https://foundation.org/grant'
+        decision = {'action':'quiet'}
+        async def plan(*,brief):
+            self.assertEqual(brief['primary']['summary'],'合成私有试印项目')
+            self.assertNotIn('不在本主题内',str(brief))
+            self.assertNotIn('ticket',brief)
+            return decision
+        async def search(*,queries):
+            calls.append(queries)
+            return ['https://127.0.0.1/private','https://test.local/page',url]
+        async def fetch(*,url):
+            calls.append(url)
+            return 'synthetic'
+        async def extract(*,url,page):
+            return dict(title='Printing support',summary='Printing grants',deadline=date.fromtimestamp(at+6*86400).isoformat())
+        def wake(day):
+            with patch('time.time',return_value=at+day*86400):
+                return asyncio.run(opportunities.discover(ref,authorized=lambda r:r==ref,planner=plan,
+                                    web_search=search,web_fetch=fetch,extract=extract))
+        with patch.object(Path,'cwd',return_value=self.cli.app):
+            with self.assertRaises(ValueError):
+                native_schedule.run('scout',ref)
+            self.assertEqual(wake(0)['status'],'quiet')
+            decision.update(action='search',query='合成私有试印项目',public_only=True)
+            self.assertEqual(wake(1)['status'],'quiet')
+            decision.update(query='printing grants',public_only=False)
+            self.assertEqual(wake(2)['status'],'quiet')
+            self.assertEqual(calls,[])
+            decision['public_only'] = True
+            result = wake(3)
+            self.assertEqual(result['primary']['url'],url)
+            self.assertEqual(wake(4)['status'],'quiet')
+            self.assertEqual(calls,[['printing grants'],url])
+            decision = {'action':'local'}
+            self.assertEqual(wake(5)['primary']['source'],'goal')
+            self.assertEqual(len(calls),2)
+        saved = native_schedule._load()
+        self.assertEqual(len(saved['reflection_history']),2)
+        self.assertNotIn('合成私有试印项目',str(saved))
+        self.assertNotIn('printing grants',str(saved))
+
+    def test_no_autonomous_search_without_live_evidence(self):
+        at,ref = self._auto_plan()
+        with patch.object(Path,'cwd',return_value=self.cli.app),patch('time.time',return_value=at):
+            self.assertEqual(native_schedule.run('think',ref)['status'],'quiet')
+        with core.transaction(now=at+1) as db:
+            db.add('goal','合成资料',topic='demo')
+        with patch.object(Path,'cwd',return_value=self.cli.app),patch('time.time',return_value=at+86400):
+            key = native_schedule.run('think',ref)['run']
+            with self.assertRaises(ValueError):
+                native_schedule.run('sources',ref,run=key,web_input=[])
+            with core.transaction(now=at+86400) as db:
+                db.add('goal','更新后的主线索',topic='demo')
+            result = native_schedule.run('decide',ref,run=key,web_input=dict(action='search',query='printing grants',public_only=True))
+            self.assertEqual(result['status'],'quiet')
+            self.assertNotIn('research',native_schedule._load())
+
     def test_public_sources_are_single_use_and_dated(self):
         ref = 'a'*24
         web = opportunities.scope('paper grants',['example.org'])

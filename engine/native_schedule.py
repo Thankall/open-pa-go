@@ -45,10 +45,12 @@ def arguments(parser):
     timing.add_argument('--next',dest='next_only',action='store_true',help='只为本主题下次值得检查的时间规划一次')
     p.add_argument('--reflect',action='store_true',help='另行授权每日一次主动思考；必须明确选择资料类别')
     p.add_argument('--include',action='append',choices=reflection.SOURCES,help='主动思考可用的本主题摘要类别，可重复')
+    p.add_argument('--auto-web',action='store_true',help='一次授权按需自主选择公开词及来源；不预设词和站点')
     p.add_argument('--web-query',help='本人明确批准、可以交给搜索服务的固定公开关键词')
     p.add_argument('--site',action='append',help='可核对原文的精确公开域名，可重复，最多三个')
     p.add_argument('--confirm',help='本次预览标识，不代替宿主原生授权')
-    for name,help in [('sources','从标准输入筛选本轮公开搜索结果网址'),('match','结束联网，按标准输入的原文核对结果匹配本地线索')]:
+    for name,help in [('decide','接收本次安静、本地或公开查询决定'),('sources','从标准输入筛选本轮公开搜索结果网址'),
+                      ('match','结束联网，按标准输入的原文核对结果匹配本地线索')]:
         p = command(name,help)
         p.add_argument('ref')
         p.add_argument('run')
@@ -60,6 +62,7 @@ def arguments(parser):
                        ('check','仅供已获准的原生调度在规定时段检查数量'),
                        ('reflect','仅供另行授权的原生调度获取主动思考线索'),
                        ('scout','仅供单独授权联网的原生任务领取当次固定查询'),
+                       ('think','仅供自主联网计划先判断是否需要公开检索'),
                        ('stop','停止本地响应；不会改变主机定时器'),
                        ('release','确认宿主已无活动任务后释放本地预留')]:
         p = command(name,help)
@@ -104,8 +107,9 @@ def onboarding():
     result = {'status':status,'guide':GUIDE,'host_checked':False,'retry_create':False}
     if status=='off':
         hints = adapters.discover()['hints']
-        return {**result,'hints':hints,'optional':True,'modes':['counts','reflect','scout'],
-                'scout':'可单独选择公开机会搜索，核实宿主隔离搜索与原文读取能力，逐项确认公开查询和域名。',
+        return {**result,'hints':hints,'optional':True,'modes':['counts','reflect','think','scout'],
+                'think':'希望自主服务时先介绍一次授权、按需公开检索；由助理判断是否搜索及选词、选站，不让本人逐项规划。',
+                'scout':'仅本人指定固定检索范围时确认公开查询和域名。',
                 'reflect':'可另行授权每日一次主动思考，选择本主题目标、画像、讨论或进度摘要；无需已有待办。',
                 'next':'核对当前会话能否原生创建并按 ID 回读任务。能则询问是否启用、主题、时区和时间；不能则明确未接入。',
                 'command':'python3 -I -B pa.py init schedule probe --help',
@@ -127,6 +131,8 @@ def onboarding():
 
 
 def _mode(state):
+    if opportunities.autonomous(state):
+        return 'think'
     return 'scout' if 'web' in state else 'reflect' if 'include' in state else 'counts'
 
 
@@ -140,7 +146,7 @@ def _probe(host,cap):
                 'next':'没有核实当前宿主原生调度能力。继续手动使用 inbox，不安装其他调度器。'}
     return {'status':'can_preview','host':host,'evidence':'agent_reported','registered':False,
             'web_ready':opportunities.CAPS.issubset(cap),'web_missing':sorted(opportunities.CAPS-set(cap)),
-            'next':'询问本人是否启用，核对主题、时区和每日时间或仅下次。用 plan 预览，不自动授权。',
+            'next':'询问是否启用，核对主题、时区和时间。联网能力核实后可一次授权按需自主搜索，勿要求本人指定关键词和网站。',
             'guide':GUIDE}
 
 
@@ -178,13 +184,18 @@ def _store(binding,now):
 
 
 def _plan(binding, prior, now, scope, *, host, zone, topic, at, next_only, confirm,reflect=False,include=None,
-          web_query=None,site=None):
+          web_query=None,site=None,auto_web=False):
     require(prior['status']=='off','已有登记或未核对请求，先查 schedule status，不重复创建')
     require(bool(include)==reflect and (not reflect or (not next_only and at and len(at)==1)),
             '主动思考须同时指定 --reflect、至少一个 --include 和一个每日时间，不适用于 --next')
     online = 'web' in (include or ())
     require(online or (web_query is None and site is None),'联网须单独加入 --include web')
-    web = opportunities.scope(web_query,site) if online else None
+    if auto_web:
+        require(online and set(include)-{'web'} and web_query is None and site is None,
+                '自主联网需要 --include web 和至少一类本地摘要，不搭配固定关键词或网站')
+        web = {'policy':'auto-v1'}
+    else:
+        web = opportunities.scope(web_query,site) if online else None
     tz = _zone(zone)
     topic = core.text(topic,80)
     require(topic.isprintable(),'主题不能带控制字符')
@@ -219,7 +230,10 @@ def _plan(binding, prior, now, scope, *, host, zone, topic, at, next_only, confi
         state['include'] = sources
         if online:
             state['web'] = web
-            request.update(title=opportunities.TITLE,prompt=opportunities.prompt(nonce,sources,web))
+            if auto_web:
+                request.update(title=opportunities.AUTO_TITLE,prompt=opportunities.auto_prompt(nonce,sources))
+            else:
+                request.update(title=opportunities.TITLE,prompt=opportunities.prompt(nonce,sources,web))
         reflection.validate(state)
     token = nonce+'.'+core.digest(json.dumps(state,sort_keys=True))[:20]
     preview = {'host':host,'topic':topic,'zone':zone,'at':at,'first_local':datetime.fromtimestamp(first,tz).isoformat(),
@@ -227,7 +241,9 @@ def _plan(binding, prior, now, scope, *, host, zone, topic, at, next_only, confi
                 'effect':'在原私有对话唤醒模型并检查一个主题，可能计费。仅反馈数量，本机记录去重，不发系统通知。'}
     if reflect:
         preview.update(mode='reflect',include=state['include'],effect=reflection.EFFECT)
-    if online:
+    if auto_web:
+        preview.update(mode='think',public_search=web,effect=opportunities.AUTO_EFFECT)
+    elif online:
         preview.update(mode='scout',public_search=web,queries=opportunities.queries(web),effect=opportunities.EFFECT)
     if confirm is None:
         return {**preview,'status':'preview','confirm':token,'create':False}
@@ -300,7 +316,11 @@ def _check(binding,state,now):
     state.update(last_slot=slot,seen=sorted(pending))
     if 'web' in state:
         state.pop('research',None)
-        if (not store.state.get('continuity',{}).get('pending',{}).get(state['topic'])
+        if opportunities.autonomous(state):
+            brief = reflection.propose(store,state,slot,planning=True)
+            if brief:
+                return {**opportunities.begin(state,slot,now,brief),'counts':dict(counts)}
+        elif (not store.state.get('continuity',{}).get('pending',{}).get(state['topic'])
                 and len(state.get('reflection_history',[]))<1500):
             return {**opportunities.begin(state,slot,now),'counts':dict(counts)}
         return {'status':'attention' if counts else 'quiet','counts':dict(counts),'retry':False}
@@ -311,24 +331,54 @@ def _check(binding,state,now):
     return {'status':'attention' if counts else 'quiet','counts':dict(counts),'retry':False}
 
 
+def _research(binding,state,now,operation,run,receipt):
+    reflection.validate(state)
+    local = datetime.fromtimestamp(now,_zone(state['zone']))
+    require(8<=local.hour<22,'不在可用时段')
+    phase = {'decide':'decide','sources':'search','match':'match'}[operation]
+    step = opportunities.current(state,run,now,phase)
+    slot = state['last_slot']
+    store = _store(binding,now)
+    lead = None
+    brief = None
+    if opportunities.autonomous(state):
+        brief = reflection.propose(store,state,slot,planning=True)
+        if not brief or step['snapshot']!=opportunities.snapshot(brief):
+            del state['research']
+            return {'status':'quiet','retry':False}
+        lead = brief['primary']
+    if operation=='decide':
+        result = opportunities.decide(state,run,now,receipt,brief)
+        if result['status']!='local':
+            return result
+        rows = []
+    elif operation=='sources':
+        return opportunities.sources(state,run,now,receipt)
+    else:
+        rows = opportunities.accept(state,run,now,local.date(),receipt)
+    evidence = reflection.propose(store,state,slot,external=rows,selected=lead)
+    return {'status':'reflect','retry':False,**evidence} if evidence else {'status':'quiet','retry':False}
+
+
 def run(operation=None,ref=None,*,web_input=None,**args):
     if operation not in (None,'status','probe'):
         require(Path.cwd()==vault.WORKSPACE,'请在原程序根目录运行调度操作')
     if web_input is not None:
-        require(operation in ('sources','match') and len(json.dumps(web_input,ensure_ascii=False,allow_nan=False).encode())<=32768,
+        require(operation in ('decide','sources','match') and len(json.dumps(web_input,ensure_ascii=False,allow_nan=False).encode())<=32768,
                 '公开来源类型或大小不符合限制')
         receipt = web_input
-    elif operation in ('verify','sources','match'):
+    elif operation in ('verify','decide','sources','match'):
         # Never hold the vault lock while waiting for stdin or host IO.
         raw = sys.stdin.buffer.read(32769)
         require(len(raw)<=32768,'回执或公开来源过大')
         receipt = json.loads(raw,object_pairs_hook=vault.unique_fields)
-    modes = {'check':'counts','reflect':'reflect','scout':'scout','sources':'scout','match':'scout'}
+    modes = {'check':('counts',),'reflect':('reflect',),'scout':('scout',),'think':('think',),
+             'decide':('think',),'sources':('scout','think'),'match':('scout','think')}
     if operation in modes:
         initial = _load()
         require(initial['status']=='registered'
                 and initial['ref']==ref and initial['scope']==_scope()
-                and _mode(initial)==modes[operation],'不是原工作区、模式和登记，停止检查')
+                and _mode(initial) in modes[operation],'不是原工作区、模式和登记，停止检查')
     binding = core.bound()
     with core.locked(Path(binding['root'])):
         scope = _scope()
@@ -356,20 +406,13 @@ def run(operation=None,ref=None,*,web_input=None,**args):
             elif operation=='feedback':
                 require(state['status']=='registered' and 'include' in state,'当前未登记主动思考')
                 result = reflection.feedback(state,now=now,**args)
-            elif operation in ('sources','match'):
-                reflection.validate(state)
-                local = datetime.fromtimestamp(now,_zone(state['zone']))
-                require(_mode(state)=='scout' and 8<=local.hour<22,'未授权联网或不在可用时段')
-                if operation=='sources':
-                    result = opportunities.sources(state,args['run'],now,receipt)
-                else:
-                    rows = opportunities.accept(state,args['run'],now,local.date(),receipt)
-                    evidence = reflection.propose(_store(binding,now),state,state['last_slot'],external=rows)
-                    result = {'status':'reflect','retry':False,**evidence} if evidence else {'status':'quiet','retry':False}
             else:
-                require(operation in modes and _mode(state)==modes[operation],
+                require(operation in modes and _mode(state) in modes[operation],
                         '调度模式不匹配')
-                result = _check(binding,state,now)
+                if operation in ('decide','sources','match'):
+                    result = _research(binding,state,now,operation,args['run'],receipt)
+                else:
+                    result = _check(binding,state,now)
                 if result['status']=='skip':
                     return result
         _save(state,scope)

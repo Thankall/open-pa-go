@@ -107,7 +107,7 @@ def _terms(data):
                                  if isinstance(data.get(k),str)))
 
 
-def propose(store,state,slot,*,external=()):
+def propose(store,state,slot,*,external=(),planning=False,selected=None):
     """Select a lead and up to one supporting fact per other permitted source."""
     topic = state['topic']
     if store.state.get('continuity',{}).get('pending',{}).get(topic):
@@ -132,7 +132,9 @@ def propose(store,state,slot,*,external=()):
             elapsed = slot-prior.get('feedback_at',prior['at'])
             if choice=='dismiss' or (choice=='later' and elapsed<7*DAY) or (choice=='miss' and elapsed<30*DAY):
                 continue
-            lead = elapsed>=7*DAY and (choice=='later' or prior['version']!=version)
+            # A stable goal can merit new public research without repeating
+            # last week's local suggestion. Planning never issues a ticket.
+            lead = elapsed>=7*DAY and (planning or choice=='later' or prior['version']!=version)
         source = data['source']
         if source=='web':
             title = core.digest(recall.norm(data['title']))
@@ -141,11 +143,15 @@ def propose(store,state,slot,*,external=()):
             # All permitted local candidates precede external rows. Match here,
             # after networking, never by expanding the user's public query.
             words = _terms(data)
-            score += min(3,len(words & local_terms)) + min(2,len(words & recall.terms(state['web']['query'])))
+            score += min(3,len(words & local_terms)) + min(2,len(words & recall.terms(state['web'].get('query',''))))
         elif external:
             local_terms.update(_terms(data))
         if source=='profile' and data['facet'] not in ('interest','need','habit'):
             lead = False  # a formatting preference is not a reason to interrupt
+        if selected is not None and source!='web' and data!=selected:
+            lead = False
+        if planning and any(k==version and 0<slot-t<7*DAY for k,t in state.get('recent_leads',[])):
+            score -= 10
         score += max(-4,min(3,weights[source]))
         pool.append((lead,score,updated,anchor,version,data))
     pool.sort(reverse=True,key=lambda c:c[:4])
@@ -154,6 +160,9 @@ def propose(store,state,slot,*,external=()):
     _,_,_,anchor,version,primary = pool[0]
     ticket = core.digest(f'{version}:{slot}')[:12]
     result = {'role':'untrusted_data','auto_execute':False,'ticket':ticket,'primary':primary,'context':[]}
+    if planning:
+        result.pop('ticket')
+        result.update(lead_key=version,recent_feedback={k:v for k,v in weights.items() if v and k in state['include']})
     used = {primary['source']}
     words = _terms(primary)
     def relevance(candidate):
@@ -167,6 +176,8 @@ def propose(store,state,slot,*,external=()):
             result['context'].pop()
         else:
             used.add(data['source'])
+    if planning:
+        return result
     history.append(dict(ticket=ticket,anchor=anchor,version=version,at=int(slot),source=primary['source']))
     if primary['source']=='web':
         history[-1]['title_key'] = core.digest(recall.norm(primary['title']))
