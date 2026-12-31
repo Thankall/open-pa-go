@@ -134,7 +134,8 @@ def guide(args):
 
 def main(argv=None):
     os.umask(0o077)
-    cli = argparse.ArgumentParser(description='open-pa-go 初始化向导；无参数进入交互，非终端默认只预览。')
+    cli = argparse.ArgumentParser(description='open-pa-go 初始化向导；无参数进入交互，非终端默认只预览。',
+                                  epilog='绑定后可用 python3 -I -B pa.py init schedule 配置当前宿主的定时检查。')
     cli.add_argument('action', nargs='?', choices=['local','git','create','restore','sync','pull'])
     cli.add_argument('--path', help='资料库本机路径，不是程序目录')
     cli.add_argument('--repo', help='本人 GitHub 资料库的仓库名或 HTTPS 地址')
@@ -149,6 +150,14 @@ def main(argv=None):
                       'guide':'engine/docs/05-初始化与同步.md'}
         else:
             result = guide(args)
+        if result.get('status') == 'bound':
+            # Never turn successful binding into a failed / retryable operation
+            # just because optional host discovery is unavailable.
+            try:
+                import native_schedule
+                result['schedule'] = native_schedule.onboarding()
+            except (ImportError,OSError,ValueError,KeyError,RuntimeError,TypeError):
+                result['schedule'] = {'status':'check','next':'pa.py init schedule','retry_create':False}
         print(json.dumps(result, ensure_ascii=False))
     except (EOFError, KeyboardInterrupt):
         print('已中断；如已提交网络请求，请先核对仓库。', file=sys.stderr)

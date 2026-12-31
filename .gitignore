@@ -15,6 +15,7 @@
 !/engine/recall.py
 !/engine/planning.py
 !/engine/proactive.py
+!/engine/native_schedule.py
 !/engine/learning.py
 !/engine/dsh/
 /engine/dsh/*
@@ -67,3 +68,4 @@
 !/engine/docs/13-客户端接入.md
 !/engine/docs/14-离线迁移与恢复.md
 !/engine/docs/15-交付范围.md
+!/engine/docs/16-初始化调度.md

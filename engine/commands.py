@@ -122,8 +122,11 @@ def parser(selected=None):
     cli.add_argument('--version',action='version',version='open-pa-go 1.0.0-dev')
     subs = cli.add_subparsers(dest='cmd', required=True)
     for name,hint in [('init','初始化/绑定外置库'),('sync','预览或保存到私有 GitHub 库'),
-                      ('pull','预览或快进更新'),('doctor','查看宿主环境与可用能力')]:
+                       ('pull','预览或快进更新'),('doctor','查看宿主环境与可用能力')]:
         subs.add_parser(name, help=hint)
+    if selected is None:
+        import native_schedule
+        native_schedule.arguments(subs.add_parser('schedule',help='配置当前宿主的原生定时检查、核对回执或停止本地检查',allow_abbrev=False))
     for cmd in ('install','uninstall'):
         p = subs.add_parser(cmd,help='工作区适配：默认只预览')
         p.add_argument('host')
@@ -375,6 +378,9 @@ def bridge(stream=False):
 
 
 def execute(cmd, **args):
+    if cmd == 'schedule':
+        import native_schedule
+        return native_schedule.run(**args)
     if cmd == 'bridge':
         return bridge(**args)
     if cmd in ('doctor','install','uninstall','connect'):
@@ -454,6 +460,8 @@ def execute(cmd, **args):
 
 
 def main(argv):
+    if argv[:2] == ['init','schedule']:
+        argv = argv[1:]
     if argv and argv[0] in ('init','sync','pull'):
         import setup_pa
         if argv[0]=='init' and any(a in ('sync','pull') for a in argv[1:2]):
