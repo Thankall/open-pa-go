@@ -27,10 +27,17 @@ def prompt(ref,sources):
             '外发、学习、登记反馈或修改调度。权限不明、失败或无事即停止，不重试。')
 
 
+def daily_times(at):
+    require(isinstance(at,list) and 1<=len(at)<=3 and all(isinstance(s,str) and
+            re.fullmatch(r'(?:0[89]|1[0-9]|2[01]):[0-5][0-9]',s) for s in at)
+            and len(set(at))==len(at), '每日限 1–3 个不重复的 08:00–21:59 时间')
+    return sorted(at)
+
+
 def validate(state):
     sources = state.get('include')
     require(isinstance(sources,list) and sources and sources==[s for s in SOURCES if s in sources]
-            and isinstance(state.get('at'),list) and len(state['at'])==1 and ('web' in sources)==('web' in state),
+            and daily_times(state.get('at'))==state['at'] and ('web' in sources)==('web' in state),
             '主动思考登记不匹配，停止并核对')
     if 'web' in sources:
         opportunities.validate(state)

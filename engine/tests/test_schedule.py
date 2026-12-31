@@ -217,25 +217,113 @@ class ScheduleTests(unittest.TestCase):
             self.assertEqual(result['status'],'quiet')
             self.assertNotIn('research',native_schedule._load())
 
+    def _daily_state(self,times,*,web=None):
+        args = dict(host='dsh-go',zone='UTC',topic='demo',at=times,next_only=False,
+                    reflect=True,include=['goal']+(['web'] if web else []),auto_web=web=='auto')
+        if web=='fixed':
+            args.update(web_query='printing grants',site=['example.org'])
+        prior = {'status':'off','generation':0}
+        def plan(token):
+            return native_schedule._plan(self.binding,prior,self.now,'a'*64,confirm=token,**args)
+        preview = plan(None)
+        with patch.object(native_schedule,'_save') as save:
+            reserved = plan(preview['confirm'])
+            save.assert_called_once()
+            state = save.call_args.args[0]
+        self.assertEqual(preview['request'],reserved['request'])
+        receipt = dict(reserved['request'],id='only-one',kind='rrule',status='active',
+                       scheduledAt=preview['first_local'],target={'kind':'session','sessionId':'offline'})
+        native_schedule._verify(state,self.now,dict(host='dsh-go',private_current_session=True,
+                                                    created=receipt,view=receipt.copy()))
+        return state
+
+    def test_daily_slots_share_registration_and_suggestion_history(self):
+        state = self._daily_state(['18:00','09:00'])
+        self.assertEqual(state['at'],['09:00','18:00'])
+        self.assertEqual(state['request']['rrule'],
+                         'DTSTART;TZID=UTC:20300206T090000\nRRULE:FREQ=DAILY;BYHOUR=9,18;BYMINUTE=0')
+        morning = state['first']
+        evening = morning+9*3600
+        with core.transaction(now=self.now) as db:
+            db.add('goal','合成计划',topic='demo')
+        check = lambda t:native_schedule._check(self.binding,state,t)['status']
+        self.assertEqual(check(morning-1),'skip')
+        self.assertEqual(check(morning),'reflect')
+        self.assertEqual(check(morning+1),'skip')
+        self.assertEqual(check(evening-1),'skip')
+        self.assertEqual(check(evening),'quiet')
+        self.assertEqual(state['last_slot'],evening)
+        self.assertEqual(len(state['reflection_history']),1)
+        self.assertEqual(state['id'],'only-one')
+        with core.transaction(now=evening+1) as db:
+            db.add('goal','另一条合成计划',topic='demo')
+        self.assertEqual(check(morning+86400+1800),'skip')
+        self.assertEqual(check(evening+86400+1799),'reflect')
+
+    def test_single_rule_selects_only_requested_pairs(self):
+        state = self._daily_state(['09:10','13:40','18:00'])
+        self.assertEqual(state['request']['rrule'].splitlines()[1],
+                         'RRULE:FREQ=DAILY;BYHOUR=9,13,18;BYMINUTE=0,10,40;BYSETPOS=2,6,7')
+        self.assertIsNone(native_schedule._window(state,core.timestamp('2030-02-06T13:10:00Z')))
+        for times in ([],['09:00','09:00'],['09:00','13:00','17:00','18:00'],['22:00']):
+            with self.assertRaises(ValueError):
+                self._daily_state(times)
+
+    def test_autonomous_slots_share_cooldown_and_expire_at_the_next_slot(self):
+        state = self._daily_state(['09:00','21:55','21:59'],web='auto')
+        with core.transaction(now=self.now) as db:
+            db.add('goal','合成目标',topic='demo')
+        # Registration is at 21:00 the previous day. A missed evening wake
+        # must not make the next morning inherit the first slot's expiry.
+        self.assertEqual(state['first'],core.timestamp('2030-02-05T21:55:00Z'))
+        morning = core.timestamp('2030-02-06T09:00:00Z')
+        evening = core.timestamp('2030-02-06T21:55:00Z')
+        decision = dict(action='search',query='printing grants',public_only=True)
+        first = native_schedule._check(self.binding,state,morning+1500)
+        self.assertEqual(state['research']['until'],morning+1800)
+        self.assertEqual(native_schedule._research(self.binding,state,morning+1501,'decide',first['run'],decision)['status'],'search')
+        second = native_schedule._check(self.binding,state,evening)
+        self.assertEqual(state['research']['until'],evening+240)
+        with self.assertRaises(ValueError):
+            opportunities.current(state,first['run'],evening,'search')
+        self.assertEqual(native_schedule._research(self.binding,state,evening,'decide',second['run'],decision)['status'],'quiet')
+        third = native_schedule._check(self.binding,state,evening+240)
+        self.assertEqual(state['research']['until'],evening+300)
+        with self.assertRaises(ValueError):
+            opportunities.current(state,third['run'],evening+300,'decide')
+
+    def test_fixed_search_once_per_day_without_isolation_capability(self):
+        caps = ['create','view','private-thread','local-exec','web-search','web-fetch']
+        self.assertTrue(native_schedule._probe('dsh-go',caps)['web_ready'])
+        state = self._daily_state(['09:00','18:00'],web='fixed')
+        at = state['first']
+        self.assertEqual(native_schedule._check(self.binding,state,at)['status'],'search')
+        with core.transaction(now=at+1) as db:
+            db.add('goal','新线索',topic='demo')
+        self.assertEqual(native_schedule._check(self.binding,state,at+9*3600)['status'],'reflect')
+        self.assertNotIn('research',state)
+        self.assertEqual(native_schedule._check(self.binding,state,at+86400)['status'],'search')
+
     def test_public_sources_are_single_use_and_dated(self):
         ref = 'a'*24
         web = opportunities.scope('paper grants',['example.org'])
-        state = dict(status='registered',ref=ref,web=web,include=['web'],last_slot=100,at=['08:00'],
+        at = core.timestamp('2030-02-06T08:00:00Z')
+        state = dict(status='registered',ref=ref,web=web,include=['web'],first=at,last_slot=at,zone='UTC',at=['08:00'],
                      request=dict(title=opportunities.TITLE,prompt=opportunities.prompt(ref,['web'],web)))
-        key = opportunities.begin(state,100,100)['run']
+        key = opportunities.begin(state,at,at)['run']
         url = 'https://example.org/award'
-        opportunities.sources(state,key,101,[url])
+        opportunities.sources(state,key,at+1,[url])
         with self.assertRaises(ValueError):
-            opportunities.sources(state,key,101,[url])
+            opportunities.sources(state,key,at+1,[url])
         today = date(2030,2,6)
         item = dict(url=url,title='Public',summary='Synthetic',deadline='2030-02-05')
         with self.assertRaises(ValueError):
-            opportunities.accept(state,key,102,today,[{**item,'url':url+'-other'}])
+            opportunities.accept(state,key,at+2,today,[{**item,'url':url+'-other'}])
         with self.assertRaises(ValueError):
-            opportunities.accept(state,key,701,today,[item])
-        self.assertEqual(opportunities.accept(state,key,103,today,[item]),[])
+            opportunities.accept(state,key,at+601,today,[item])
+        self.assertEqual(opportunities.accept(state,key,at+3,today,[item]),[])
         with self.assertRaises(ValueError):
-            opportunities.accept(state,key,104,today,[])
+            opportunities.accept(state,key,at+4,today,[])
 
     def test_recheck_before_dispatch(self):
         at = self.plan.at_ms / 1000

@@ -35,15 +35,16 @@ def arguments(parser):
     command('status','本地登记及接入步骤，不查询主机任务列表')
     p = command('probe','按 Agent 实际可用工具判断本次能否接入；不探测其他会话')
     p.add_argument('--host',required=True,choices=(*HOSTS,'codex-cli','unknown'))
-    p.add_argument('--cap',action='append',default=[],choices=('create','view','private-thread','local-exec',*sorted(opportunities.CAPS)))
+    # Older clients may still report public-only. It is not a prerequisite.
+    p.add_argument('--cap',action='append',default=[],choices=('create','view','private-thread','local-exec','public-only',*sorted(opportunities.CAPS)))
     p = command('plan','预览；本人确认后加 --confirm 只预留一次原生创建请求')
     p.add_argument('--host',required=True,choices=HOSTS)
     p.add_argument('--zone',required=True,help='明确核对的 IANA 时区')
     p.add_argument('--topic',default='common')
     timing = p.add_mutually_exclusive_group(required=True)
-    timing.add_argument('--at',action='append',help='每日 HH:MM，可重复 1–3 次，分钟须相同')
+    timing.add_argument('--at',action='append',help='同一任务每日 1–3 个 HH:MM，每个时间各写一次 --at')
     timing.add_argument('--next',dest='next_only',action='store_true',help='只为本主题下次值得检查的时间规划一次')
-    p.add_argument('--reflect',action='store_true',help='另行授权每日一次主动思考；必须明确选择资料类别')
+    p.add_argument('--reflect',action='store_true',help='另行授权每日 1–3 次主动思考；必须明确选择资料类别')
     p.add_argument('--include',action='append',choices=reflection.SOURCES,help='主动思考可用的本主题摘要类别，可重复')
     p.add_argument('--auto-web',action='store_true',help='一次授权按需自主选择公开词及来源；不预设词和站点')
     p.add_argument('--web-query',help='本人明确批准、可以交给搜索服务的固定公开关键词')
@@ -110,7 +111,7 @@ def onboarding():
         return {**result,'hints':hints,'optional':True,'modes':['counts','reflect','think','scout'],
                 'think':'希望自主服务时先介绍一次授权、按需公开检索；由助理判断是否搜索及选词、选站，不让本人逐项规划。',
                 'scout':'仅本人指定固定检索范围时确认公开查询和域名。',
-                'reflect':'可另行授权每日一次主动思考，选择本主题目标、画像、讨论或进度摘要；无需已有待办。',
+                'reflect':'可另行授权同一任务每日 1–3 次主动思考，选择本主题目标、画像、讨论或进度摘要；无需已有待办。',
                 'next':'核对当前会话能否原生创建并按 ID 回读任务。能则询问是否启用、主题、时区和时间；不能则明确未接入。',
                 'command':'python3 -I -B pa.py init schedule probe --help',
                 'hosts':{'dsh-go':['schedule_create','schedule_view'],'codex-desktop':'当前私有对话的计划任务创建与查看，非 CLI 标记',
@@ -159,22 +160,53 @@ def _zone(value):
 
 
 def _times(at):
-    require(1<=len(at)<=3 and len(set(at))==len(at) and all(
-        re.fullmatch(r'(?:0[89]|1[0-9]|2[01]):[0-5][0-9]',s) for s in at), '每日限 1–3 个不重复的 08:00–21:59 时间')
-    require(len({s[3:] for s in at})==1,'同一日程的分钟须相同')
-    return sorted(at)
+    return reflection.daily_times(at)
+
+
+def _daily_rule(times):
+    hours = sorted({s[:2] for s in times})
+    minutes = sorted({s[3:] for s in times})
+    rule = ('RRULE:FREQ=DAILY;BYHOUR='+','.join(str(int(h)) for h in hours)
+            +';BYMINUTE='+','.join(str(int(m)) for m in minutes))
+    # BYHOUR × BYMINUTE is a Cartesian product. Select just the requested
+    # pairs in daily chronological order, never wake for the extra pairs.
+    pairs = [h+':'+m for h in hours for m in minutes]
+    if len(pairs)>len(times):
+        rule += ';BYSETPOS='+','.join(str(i) for i,pair in enumerate(pairs,1) if pair in times)
+    return rule
+
+
+def _slots(zone,day,times):
+    # Skip nonexistent wall times; a repeated wall minute is one slot.
+    for value in times:
+        wall = datetime.fromisoformat(f'{day}T{value}').replace(tzinfo=zone,fold=0)
+        stamp = int(wall.timestamp())
+        if datetime.fromtimestamp(stamp,zone)==wall:
+            yield stamp
 
 
 def _daily(zone, times, now):
-    # Skip nonexistent wall times; a repeated wall minute is one slot.
     for day in range(3):
         date = datetime.fromtimestamp(now,zone).date()+timedelta(days=day)
-        for value in times:
-            wall = datetime.fromisoformat(f'{date}T{value}').replace(tzinfo=zone)
-            stamp = wall.timestamp()
-            if stamp>now and datetime.fromtimestamp(stamp,zone)==wall:
-                return int(stamp)
+        for stamp in _slots(zone,date,times):
+            if stamp>now:
+                return stamp
     raise ValueError('没有有效的下次时间')
+
+
+def _window(state,now):
+    """Current half-open window, independent of whether the wake was consumed."""
+    zone = _zone(state['zone'])
+    local = datetime.fromtimestamp(now,zone)
+    if now<state['first'] or not 8<=local.hour<22:
+        return None
+    slots = list(_slots(zone,local.date(),_times(state['at']))) if state['at'] else [state['first']]
+    slot = max((s for s in slots if state['first']<=s<=now),default=None)
+    if slot is None:
+        return None
+    quiet = local.replace(hour=22,minute=0,second=0,microsecond=0,fold=0).timestamp()
+    end = min(slot+1800,quiet,*(s for s in slots if s>slot))
+    return (slot,end) if now<end else None
 
 
 def _store(binding,now):
@@ -186,8 +218,8 @@ def _store(binding,now):
 def _plan(binding, prior, now, scope, *, host, zone, topic, at, next_only, confirm,reflect=False,include=None,
           web_query=None,site=None,auto_web=False):
     require(prior['status']=='off','已有登记或未核对请求，先查 schedule status，不重复创建')
-    require(bool(include)==reflect and (not reflect or (not next_only and at and len(at)==1)),
-            '主动思考须同时指定 --reflect、至少一个 --include 和一个每日时间，不适用于 --next')
+    require(bool(include)==reflect and (not reflect or (not next_only and at)),
+            '主动思考须同时指定 --reflect、至少一个 --include 和每日 1–3 个时间，不适用于 --next')
     online = 'web' in (include or ())
     require(online or (web_query is None and site is None),'联网须单独加入 --include web')
     if auto_web:
@@ -213,8 +245,7 @@ def _plan(binding, prior, now, scope, *, host, zone, topic, at, next_only, confi
         at = _times(at)
         first = _daily(tz,at,now+120)
         start = datetime.fromtimestamp(first,tz).strftime(f'DTSTART;TZID={zone}:%Y%m%dT%H%M%S')
-        hours = ','.join(str(int(s[:2])) for s in at)
-        rule = f'RRULE:FREQ=DAILY;BYHOUR={hours};BYMINUTE={int(at[0][3:])}'
+        rule = _daily_rule(at)
     nonce = secrets.token_hex(12) if confirm is None else confirm.partition('.')[0]
     require(re.fullmatch('[a-f0-9]{24}',nonce),'预览标识格式无效')
     prompt = ('仅在已授权的原生定时事件、本人原私有主对话和原本地项目根目录中执行一次 '
@@ -245,6 +276,8 @@ def _plan(binding, prior, now, scope, *, host, zone, topic, at, next_only, confi
         preview.update(mode='think',public_search=web,effect=opportunities.AUTO_EFFECT)
     elif online:
         preview.update(mode='scout',public_search=web,queries=opportunities.queries(web),effect=opportunities.EFFECT)
+    if at:
+        preview['effect'] = f'同一任务每日唤醒 {len(at)} 次。'+preview['effect']
     if confirm is None:
         return {**preview,'status':'preview','confirm':token,'create':False}
     require(confirm==token and first>now+120,'预览已变化或距首次运行不足两分钟，请重新预览')
@@ -290,14 +323,10 @@ def _check(binding,state,now):
     require(state['status']=='registered','没有已核对的本地登记')
     if 'include' in state:
         reflection.validate(state)
-    tz = _zone(state['zone'])
-    local = datetime.fromtimestamp(now,tz)
-    slot = state['first']
-    if state['at']:
-        slots = [datetime.fromisoformat(f'{local.date()}T{s}').replace(tzinfo=tz).timestamp() for s in _times(state['at'])]
-        slot = max((s for s in slots if s<=now and datetime.fromtimestamp(s,tz).strftime('%H:%M') in state['at']),default=0)
-    if slot<state['first'] or not 0<=now-slot<1800 or not 8<=local.hour<22 or slot<=state.get('last_slot',0):
+    window = _window(state,now)
+    if not window or window[0]<=state.get('last_slot',0):
         return {'status':'skip','retry':False}
+    slot = window[0]
     store = _store(binding,now)
     seen = set(state.get('seen',[]))
     pending = set()
@@ -320,10 +349,15 @@ def _check(binding,state,now):
             brief = reflection.propose(store,state,slot,planning=True)
             if brief:
                 return {**opportunities.begin(state,slot,now,brief),'counts':dict(counts)}
-        elif (not store.state.get('continuity',{}).get('pending',{}).get(state['topic'])
+            return {'status':'attention' if counts else 'quiet','counts':dict(counts),'retry':False}
+        if (not store.state.get('continuity',{}).get('pending',{}).get(state['topic'])
                 and len(state.get('reflection_history',[]))<1500):
-            return {**opportunities.begin(state,slot,now),'counts':dict(counts)}
-        return {'status':'attention' if counts else 'quiet','counts':dict(counts),'retry':False}
+            # Fixed plans repeat exactly the same query. Issue it at most once
+            # per local date, but still consider fresh local evidence later.
+            day = datetime.fromtimestamp(slot,_zone(state['zone'])).date().isoformat()
+            if state.get('fixed_search_day')!=day:
+                state['fixed_search_day'] = day
+                return {**opportunities.begin(state,slot,now),'counts':dict(counts)}
     if 'include' in state:
         evidence = reflection.propose(store,state,slot)
         if evidence:
