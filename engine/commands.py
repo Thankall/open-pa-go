@@ -127,6 +127,15 @@ def parser(selected=None):
     if selected is None:
         import native_schedule
         native_schedule.arguments(subs.add_parser('schedule',help='配置当前宿主的原生定时检查、核对回执或停止本地检查',allow_abbrev=False))
+        p = subs.add_parser('continuity',help='检查或配置本机身份恢复；不自动安装宿主插件',allow_abbrev=False)
+        choice = p.add_mutually_exclusive_group()
+        choice.add_argument('--mode',choices=('rules','dsh','hook','off'))
+        choice.add_argument('--export',action='store_true',help='私有终端：输出本机嵌入参数，勿复制到聊天')
+        choice.add_argument('--probe',action='store_true',help='按宿主核实的能力建议恢复方式，不安装')
+        p.add_argument('--cap',action='append',choices=('private-owner','human-source','pre-model','compaction',
+                                                       'data-only','dsh-embed','local-hook','workspace-rules'))
+        p.add_argument('--topic')
+        p.add_argument('--confirm',help='确认本次本机设置预览，不是宿主授权')
     for cmd in ('install','uninstall'):
         p = subs.add_parser(cmd,help='工作区适配：默认只预览')
         p.add_argument('host')
@@ -153,6 +162,9 @@ def parser(selected=None):
         p.add_argument('--topic',default='common',help='当前主题；查询包含公共主题 common')
         return p
     scoped(subs.add_parser('resume', help='只读重建身份、偏好、工作状态和未核对回合'))
+    p = subs.add_parser('recover',help='按本机许可只读恢复精简身份，不消费提醒',allow_abbrev=False)
+    p.add_argument('--rebuild',action='store_true',help='首次或压缩后附带偏好、重要记忆和任务线索')
+    p.add_argument('--hook',help=argparse.SUPPRESS)
     scoped(subs.add_parser('health',help='只读查看记录库用量、待查数量与交互式降级原因'))
     p = scoped(subs.add_parser('show',help='显式核对一条同主题记录的当前全文与来源，不查聊天归档'))
     p.add_argument('ident')
@@ -322,19 +334,30 @@ def bridge_request(raw, pinned):
     require(len(raw) <= 65536, '事件过大')
     obj = json.loads(raw,object_pairs_hook=vault.unique_fields)
     require(isinstance(obj, dict) and obj.get('private') is True and obj.get('source') == 'human'
-            and obj.get('phase') in ('resume', 'before', 'after'), '拒绝未核验事件')
+            and obj.get('phase') in ('resume', 'before', 'after','recover'), '拒绝未核验事件')
+    readonly = obj['phase']=='recover'
+    require(pinned.setdefault('recovery_only',readonly)==readonly,'不得混用只读恢复与事件桥')
+    if readonly:
+        require(set(obj)<= {'private','source','space','topic','binding','phase','recovery','rebuild'}
+                and isinstance(obj.get('recovery'),str)
+                and pinned.setdefault('recovery',obj['recovery'])==obj['recovery'],'恢复范围变化')
     config = vault.load(vault.config_file())
     require(config['space_id'] == obj.get('space') and config['workspace'] == str(vault.WORKSPACE),
             '宿主绑定已变更')
     scope = core.digest(json.dumps([config[k] for k in ('workspace','mode','path','space_id')]))
     require(obj.get('binding',scope) == scope and pinned.setdefault('binding',scope) == scope,
             '宿主范围已变更')
+    topic = core.text(obj.get('topic', 'common'), 80)
+    if readonly:
+        import recovery
+        recovery.check_bridge(topic,obj['recovery'],obj.get('rebuild'))
     binding = core.bound()
     require(binding['space_id'] == obj['space'] and binding['mode'] == config['mode']
             and str(vault.data_root(config['mode'], config['path'])) == binding['root'], '宿主资料库已变更')
-    topic = core.text(obj.get('topic', 'common'), 80)
     require(pinned.setdefault('scope',(binding,topic)) == (binding,topic), '会话范围已变更')
     with core.transaction(expected=binding) as store:
+        if readonly:
+            return {'packet':recovery.bridge_packet(store,topic,obj['recovery'],obj.get('rebuild'))}
         if obj['phase'] == 'resume':
             return {'continuity': continuity.resume(store, topic)}
         event = core.text(obj['event'], 160)
@@ -378,6 +401,9 @@ def bridge(stream=False):
 
 
 def execute(cmd, **args):
+    if cmd in ('continuity','recover'):
+        import recovery
+        return recovery.configure(**args) if cmd=='continuity' else recovery.recover(**args)
     if cmd == 'schedule':
         import native_schedule
         return native_schedule.run(**args)
@@ -460,7 +486,7 @@ def execute(cmd, **args):
 
 
 def main(argv):
-    if argv[:2] == ['init','schedule']:
+    if argv[:1] == ['init'] and argv[1:2] in (['schedule'],['continuity']):
         argv = argv[1:]
     if argv and argv[0] in ('init','sync','pull'):
         import setup_pa
@@ -469,7 +495,7 @@ def main(argv):
             return 2
         return setup_pa.main(argv[1:] if argv[0]=='init' else argv)
     # Cold invocations needn't materialize every unrelated record subcommand.
-    selected = argv[0] if argv and argv[0] in (*core.KINDS, 'context', 'resume', 'hook', 'bridge') else None
+    selected = argv[0] if argv and argv[0] in (*core.KINDS, 'context', 'resume','recover', 'hook', 'bridge') else None
     args = parser(selected).parse_args(argv)
     try:
         result = execute(**vars(args))

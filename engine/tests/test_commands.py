@@ -21,14 +21,14 @@ class CliTests(unittest.TestCase):
         src = Path(__file__).resolve().parents[2]
         shutil.copy(src/'pa.py',self.app)
         (self.app/'engine').mkdir()
-        for module in ('adapters','commands','continuity','core','learning','mcp_stdio','native_schedule','planning','portable','private_github','proactive','recall','setup_pa','vault'):
+        for module in ('adapters','commands','continuity','core','learning','mcp_stdio','native_schedule','planning','portable','private_github','proactive','recall','recovery','setup_pa','vault'):
             shutil.copy(src/'engine'/(module+'.py'),self.app/'engine')
         self.data = self.home/'独立目录'
         self.bind(self.data)
 
-    def invoke(self,*args,stdin='',ok=True):
+    def invoke(self,*args,stdin='',ok=True,workspace=False):
         proc = subprocess.run([sys.executable,'-I','-B',self.app/'pa.py',*args],
-                              cwd=self.home,input=stdin,env=self.env,capture_output=True,
+                              cwd=self.app if workspace else self.home,input=stdin,env=self.env,capture_output=True,
                               encoding='utf-8',timeout=20)
         self.assertEqual(proc.returncode,0 if ok else 1,proc.stderr)
         if args[0]=='mcp':

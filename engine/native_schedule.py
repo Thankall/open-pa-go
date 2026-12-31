@@ -12,7 +12,6 @@ from pathlib import Path
 import re
 import secrets
 import sys
-import tempfile
 import time
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -20,7 +19,7 @@ import adapters
 import core
 import proactive
 import vault
-from vault import require
+from vault import binding_stamp as _scope, require
 
 HOSTS = ('dsh-go','codex-desktop','native')
 GUIDE = 'engine/docs/16-初始化调度.md'
@@ -57,13 +56,6 @@ def _path():
     return vault.config_file().with_suffix('.schedule.json')
 
 
-def _scope():
-    cfg = vault.config_file()
-    stamp = vault.regular(cfg)
-    # A fresh bind of the same restored vault is not the old delegation.
-    return core.digest(json.dumps([vault.load(cfg),stamp.st_dev,stamp.st_ino,stamp.st_ctime_ns],sort_keys=True))
-
-
 def _load():
     path = _path()
     if not os.path.lexists(path):
@@ -87,20 +79,7 @@ def _load():
 
 
 def _save(obj, scope):
-    path = _path()
-    payload = json.dumps(obj,ensure_ascii=False,allow_nan=False).encode()
-    require(len(payload)<=1024*1024,'本机检查历史过大，停止检查')
-    with tempfile.NamedTemporaryFile(dir=path.parent,prefix='.schedule-',delete=False) as f:
-        tmp = Path(f.name)
-        try:
-            f.write(payload)
-            f.flush()
-            os.fsync(f.fileno())
-            f.close()
-            require(_scope()==scope,'绑定已变更，请先核对原任务')
-            os.replace(tmp,path)
-        finally:
-            tmp.unlink(missing_ok=True)
+    vault.save_local('schedule',obj,scope)
 
 
 def onboarding():

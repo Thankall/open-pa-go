@@ -12,6 +12,7 @@
 !/engine/private_github.py
 !/engine/core.py
 !/engine/continuity.py
+!/engine/recovery.py
 !/engine/recall.py
 !/engine/planning.py
 !/engine/proactive.py
@@ -69,3 +70,4 @@
 !/engine/docs/14-离线迁移与恢复.md
 !/engine/docs/15-交付范围.md
 !/engine/docs/16-初始化调度.md
+!/engine/docs/17-自动身份恢复.md

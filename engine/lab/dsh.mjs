@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createRequire } from 'node:module'
 import { join } from 'node:path'
-import { createBridge } from '../dsh/bridge.mjs'
+import { createBridge, mountRecovery } from '../dsh/bridge.mjs'
 
 const [root, python, configHome, space, task] = process.argv.slice(2)
 assert.equal(root, join(process.cwd(), 'copied app'))
@@ -118,6 +118,47 @@ try {
     assert.ok(!request.some(m => m.source?.kind === 'open-pa-go'))
     assert.ok(failures.includes('unavailable'))
   } finally { await slow.dispose() }
+  const pa = (...args) => JSON.parse(execFileSync(python,['-I','-B',join(root,'pa.py'),...args],{
+    cwd:root,timeout:5000,env:{HOME:process.cwd(), XDG_CONFIG_HOME:configHome, LANG:'C.UTF-8',PATH:'/usr/bin:/bin'}}))
+  const select = ['init','continuity','--mode','dsh']
+  pa(...select,'--confirm',pa(...select).confirm)
+  const {profile} = pa('init','continuity','--export')
+  const existing = await open('pa-existing')
+  let mounted, authorized = true
+  try {
+    const live = existing.agent
+    mounted = await mountRecovery(ctx,live,{...profile,attest:session =>
+      authorized && session===live.session ? {sessionId:session.id,privateOwner:true,shared:false,local:true,
+        cwd:root,space,topic:'common',recovery:profile.recovery} : null})
+    assert.equal(mounted.status().status,'attached')
+    await send(live,'not a human','fixture-automation')
+    assert.equal(mounted.status().admitted,0)
+    const fresh = async text => {
+      const request = await send(live,text)
+      const index = request.findLastIndex(m => m.content[0]?.text===text)
+      assert.ok(index>=0)
+      const message = request.slice(index+1).find(m => m.source?.form==='recovery')
+      assert.equal(message?.source.kind,'open-pa-go')
+      return JSON.parse(message.content[0].text)
+    }
+    assert.equal((await fresh('fixture '.repeat(1200))).level,'rebuild')
+    assert.equal((await fresh('我喜欢合成咖啡')).level,'turn')
+    assert.equal(mounted.status().admitted,2)
+    await ctx.compaction.compactNow(live,new AbortController().signal)
+    pa('identity','--revision','1','--name','合成南星')
+    const rebuilt = await fresh('接着做')
+    assert.equal(rebuilt.identity.name,'合成南星')
+    assert.equal(rebuilt.focus.progress,90)
+    assert.equal(rebuilt.preferences[0].text,'采用公制')
+    assert.equal(mounted.status().afterCompaction,1)
+    authorized = false
+    const revoked = await send(live,'撤回许可')
+    assert.notEqual(revoked.at(-1).source?.kind,'open-pa-go')
+    assert.equal(mounted.status().status,'inactive')
+  } finally {
+    await mounted?.dispose()
+    await existing.dispose()
+  }
   console.log('10 real DSH compactions; 11 fresh PA contexts; excluded session isolated')
 } finally {
   await handle.dispose()

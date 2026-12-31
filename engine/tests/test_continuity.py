@@ -27,6 +27,61 @@ class RecoveryTests(unittest.TestCase):
                      user='合成用户消息', outcome='completed')
         return self.pa('hook', phase, stdin=json.dumps({**event, **overrides}))
 
+    def local(self,*args,**options):
+        return self.pa(*args,workspace=True,**options)
+
+    def select(self,mode,*args):
+        cmd = ('init','continuity','--mode',mode,*args)
+        preview = self.local(*cmd)
+        self.assertFalse(preview['changed'])
+        self.local(*cmd,'--confirm','wrong',ok=False)
+        return self.local(*cmd,'--confirm',preview['confirm'])
+
+    def test_selective_recovery_and_clear(self):
+        self.assertEqual(self.pa('init')['continuity']['status'],'off')
+        self.pa('recover',ok=False)
+        self.assertFalse(self.local('recover')['personal_data'])
+        probe = self.local('init','continuity','--probe','--cap','workspace-rules','--cap','dsh-embed')
+        self.assertEqual(probe['recommended'],'rules')
+        self.assertFalse(probe['automatic_verified'])
+        self.pa('identity','--revision','0','--name','合成灯塔')
+        self.pa('profile','add','合成公制','--key','单位')
+        self.pa('memory','add','近期决定','--importance','5','--topic','demo')
+        self.pa('memory','add','候选','--importance','5','--topic','demo','--candidate')
+        self.pa('memory','add','其他内容','--importance','5','--topic','other')
+        self.pa('intent','add','只提醒一次','--trigger','灯塔','--topic','demo')
+        path = self.cli.data/'records.json'
+        previous = path.read_bytes()
+        self.assertEqual(self.select('rules','--topic','demo')['status'],'rules')
+        turn = self.local('recover')
+        self.assertEqual(turn['identity']['name'],'合成灯塔')
+        self.assertNotIn('preferences',turn)
+        self.assertNotIn('recent',turn)
+        expanded = self.local('recover','--rebuild')
+        self.assertEqual(expanded['preferences'][0]['text'],'合成公制')
+        self.assertEqual([r['text'] for r in expanded['recent']],['近期决定'])
+        self.assertEqual(previous,path.read_bytes())
+        self.pa('identity','--revision','1','--reset')
+        self.assertFalse(self.local('recover')['personalized'])
+        self.assertNotIn('合成灯塔',str(self.local('recover','--rebuild')))
+
+    def test_profile_revocation_and_pipe_isolation(self):
+        self.select('hook')
+        argv = self.local('init','continuity','--export')['profile']['turn']
+        self.assertEqual(self.local(*argv[5:])['level'],'turn')
+        self.assertEqual(self.select('dsh')['status'],'configured')
+        self.local(*argv[5:],ok=False)
+        self.assertFalse(self.local('recover')['personal_data'])
+        profile = self.local('init','continuity','--export')['profile']
+        frame = dict(phase='recover',source='human',private=True,space=profile['space'],topic='common',
+                     recovery=profile['recovery'],rebuild=True)
+        self.assertEqual(self.local('bridge',stdin=json.dumps(frame))['packet']['level'],'rebuild')
+        for change in ({'user':'not admitted'},{'topic':'other'},{'source':'schedule'},{'rebuild':1}):
+            self.local('bridge',stdin=json.dumps({**frame,**change}),ok=False)
+        self.select('off')
+        self.local('bridge',stdin=json.dumps(frame),ok=False)
+        self.assertFalse((self.cli.data/'records.json').exists())
+
     def test_ten_cold_restarts_then_vault_migration_and_mcp(self):
         # Stronger than relying on a summary: pass no message history to the new process.
         self.assertEqual(self.pa('resume')['identity']['revision'], 0)

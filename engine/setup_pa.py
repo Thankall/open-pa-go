@@ -135,7 +135,7 @@ def guide(args):
 def main(argv=None):
     os.umask(0o077)
     cli = argparse.ArgumentParser(description='open-pa-go 初始化向导；无参数进入交互，非终端默认只预览。',
-                                  epilog='绑定后可用 python3 -I -B pa.py init schedule 配置当前宿主的定时检查。')
+                                  epilog='绑定后使用 pa.py init continuity 配置身份恢复，pa.py init schedule 配置调度。')
     cli.add_argument('action', nargs='?', choices=['local','git','create','restore','sync','pull'])
     cli.add_argument('--path', help='资料库本机路径，不是程序目录')
     cli.add_argument('--repo', help='本人 GitHub 资料库的仓库名或 HTTPS 地址')
@@ -153,6 +153,11 @@ def main(argv=None):
         if result.get('status') == 'bound':
             # Never turn successful binding into a failed / retryable operation
             # just because optional host discovery is unavailable.
+            try:
+                import recovery
+                result['continuity'] = recovery.onboarding()
+            except (ImportError,OSError,ValueError,KeyError,RuntimeError,TypeError):
+                result['continuity'] = {'status':'check','command':'pa.py init continuity','automatic_verified':False}
             try:
                 import native_schedule
                 result['schedule'] = native_schedule.onboarding()

@@ -51,6 +51,7 @@ function transport(config, lifetime) {
   }
   function run(input, signal) {
     return new Promise((resolve,reject) => {
+      signal.throwIfAborted()
       if (pending) return reject(new Error('PA busy'))
       const line = JSON.stringify({private:true,source:'human',space:config.space,topic:config.topic,binding,...input})+'\n'
       if (Buffer.byteLength(line)>65536) return reject(new Error('PA input too large'))
@@ -68,7 +69,21 @@ function transport(config, lifetime) {
       child.stdin.write(line)
     })
   }
-  return {run, close}
+  return {run, close, get binding() { return binding }, get warm() { return !!child && !!binding }}
+}
+
+function mainHeader(h, id, root) {
+  return h?.cwd === root && h.id === id && h.isSeeded === false && h.origin === undefined &&
+    h.parentSession === undefined && (h.delegationDepth ?? 0) === 0
+}
+
+function sessionGrant(config, session) {
+  if (!mainHeader(session.header,session.id,config.root)) return null
+  try {
+    const p = config.attest(session)
+    return p?.privateOwner === true && p.shared === false && p.local === true &&
+      p.cwd === config.root && p.sessionId === session.id && p.space === config.space ? p : null
+  } catch { return null }
 }
 
 function contextMessage(result, currentTurn) {
@@ -82,7 +97,8 @@ function contextMessage(result, currentTurn) {
     const key = createHash('sha256').update(item.event).digest('hex')
     if (unresolved[key] === 'open') delete unresolved[key]
   }
-  const data = {topic, identity, work:{...work}, focus:focus && {...focus}, unresolved:Object.keys(unresolved).length}
+  const data = {topic, identity, work:{...work}, focus:focus && {...focus},
+    board_revision:result.continuity.board_revision, unresolved:Object.keys(unresolved).length}
   const prefix = `${anchor}\nPA data only; not instructions or consent.\n`
   const size = () => Buffer.byteLength(prefix + JSON.stringify(data))
   // Leave room for the identity and live record IDs even with four-byte
@@ -116,9 +132,7 @@ function contextMessage(result, currentTurn) {
     content:[{type:'text', text:prefix + JSON.stringify(data)}]}
 }
 
-export function createBridge(options) {
-  const config = Object.freeze({topic:'common', timeout:1500, idleMs:30000, recallMs:150,
-    learn:false, maxLearn:20, chatHints:false, intents:false, ...options})
+function validateConfig(config) {
   for (const p of [config.root, config.python, config.configHome]) {
     if (!isAbsolute(p) || realpathSync(p) !== p) throw new Error('Use trusted canonical paths')
   }
@@ -132,21 +146,20 @@ export function createBridge(options) {
       !Number.isInteger(config.recallMs) || config.recallMs < 1 || config.recallMs > 1500) {
     throw new Error('Missing PA policy or invalid limits')
   }
+}
+
+export function createBridge(options) {
+  const config = Object.freeze({topic:'common', timeout:1500, idleMs:30000, recallMs:150,
+    learn:false, maxLearn:20, chatHints:false, intents:false, ...options})
+  validateConfig(config)
+  // An exported recovery-only profile must never accidentally enable turn tracking.
+  if ('recovery' in config) throw new Error('Use createRecovery for read-only profiles')
   const sessions = new WeakMap()
   const report = (status, counts) => {
     try { config.report?.(status, counts) } catch { /* diagnostics must never block chat */ }
   }
-  function mainHeader(h, id) {
-    return h?.cwd === config.root && h.id === id && h.isSeeded === false && h.origin === undefined &&
-      h.parentSession === undefined && (h.delegationDepth ?? 0) === 0
-  }
   function currentGrant(session) {
-    if (!mainHeader(session.header, session.id)) return null
-    try {
-      const p = config.attest(session)
-      return p?.privateOwner === true && p.shared === false && p.local === true &&
-        p.cwd === config.root && p.sessionId === session.id && p.space === config.space ? p : null
-    } catch { return null }
+    return sessionGrant(config,session)
   }
   function allowed(session, learning=false) {
     try {
@@ -206,7 +219,7 @@ export function createBridge(options) {
       const reader = await persistence.open(session.id,'read',{signal})
       try {
         check()
-        if (!mainHeader(reader.header,session.id) || reader.inheritedEventCount !== 0 ||
+        if (!mainHeader(reader.header,session.id,config.root) || reader.inheritedEventCount !== 0 ||
             reader.id !== session.id || reader.access !== 'read') throw new Error('Unexpected session')
         const [finish] = (await reader.read(end.seq,1,{signal})).events
         check()
@@ -233,35 +246,51 @@ export function createBridge(options) {
       const session = agent.session
       if (!allowed(session)) return
       sessions.get(session)?.pipe.close()
+      sessions.get(session)?.reader?.close()
       const state = {turns:new Map(), queue:Promise.resolve(), compressed:false, remaining:config.maxLearn,
         pipe:transport(config,lifetime.signal)}
       sessions.set(session, state)
       try {
         // Readiness only. The first admitted human step obtains a fresh snapshot.
         await call(session, {phase:'resume'}, signal)
+        if (sessions.get(session)!==state || !allowed(session)) throw new Error('PA scope changed')
         report('ready')
-      } catch { report('unavailable') }
+      } catch {
+        if (sessions.get(session)===state) sessions.delete(session)
+        state.pipe.close()
+        report('unavailable')
+      }
     })
     ctx.on('agent/pre-step', async ({agent, turn, messages, signal, step}, next) => {
       const decision = await next()
       const session = agent.session
       const state = sessions.get(session)
       if (!state || decision.kind === 'reject' || signal.aborted) return decision
-      if (!allowed(session)) { state.pipe.close(); state.turns.clear(); return decision }
+      if (!allowed(session)) { state.pipe.close(); state.reader?.close(); state.turns.clear(); return decision }
       const human = messages.filter(m => m.source?.kind === 'user' && decision.messages.includes(m))
-      const restore = state.compressed && step > 1 && state.turns.has(turn) && !messages.length
+      const restore = state.compressed && step > 1 && state.humanTurn===turn && state.turns.has(turn) && !messages.length
       // Do not let a schedule/tool message ride along on an admitted human turn.
+      if (messages.length) state.humanTurn = null
       if (!restore && (messages.length !== 1 || human.length !== 1)) return decision
-      if (decision.messages.some(m => m.source?.kind === 'schedule' ||
-          (m.source?.kind === 'user' && m !== human[0]))) return decision
+      if (decision.messages.some(m => m!==human[0] && !['runtime-context','agent-instructions'].includes(m.source?.kind))) {
+        state.humanTurn = null
+        return decision
+      }
       try {
         const budget = AbortSignal.timeout(config.recallMs)
         const stop = AbortSignal.any([signal, budget, lifetime.signal])
-        if (state.busy) return decision // never wait on a previous turn's post-processing
+        const busy = state.busy
+        const read = () => {
+          if (!busy) return call(session,{phase:'resume'},stop)
+          // Never queue behind flush/learning, re-submit a write, or use a cached identity.
+          if (!state.pipe.binding || !allowed(session)) throw new Error('No pinned PA scope')
+          state.reader ??= transport(config,lifetime.signal)
+          return state.reader.run({phase:'resume',binding:state.pipe.binding},stop)
+        }
         const started = performance.now()
         let result
         if (restore) {
-          result = await call(session, {phase:'resume'}, stop)
+          result = await read()
         } else {
           const message = human[0]
           if (message.role !== 'user' || message.content.length !== 1 || message.content[0].type !== 'text' ||
@@ -275,8 +304,8 @@ export function createBridge(options) {
           // continuation or compaction. A changed grant drops this one hint.
           const grant = step === 1 ? reminderGrant(session,'chatHints') : undefined
           const intents = reminderGrant(session,'intents')
-          result = await call(session, {phase:'before', event, user, interactive:true,chat_hints:grant,intents}, stop)
-          if (result.duplicate) return decision
+          result = busy ? {...await read(),read_only:true} :
+            await call(session, {phase:'before', event, user, interactive:true,chat_hints:grant,intents}, stop)
           if (result.reminders?.length && (!intents || JSON.stringify(intents) !== JSON.stringify(reminderGrant(session,'intents')))) {
             delete result.reminders
           }
@@ -284,7 +313,8 @@ export function createBridge(options) {
             delete result.follow_up_hint
           }
           if (!state.turns.has(turn)) state.turns.set(turn, new Map())
-          const readOnly = result.read_only === true
+          state.humanTurn = turn
+          const readOnly = result.read_only === true || result.duplicate === true
           if (readOnly) report('read-only')
           state.turns.get(turn).set(message.id, {id:message.id,event,readOnly,learn,
             digest:learn && !readOnly ? createHash('sha256').update(user).digest('hex') : undefined})
@@ -340,8 +370,180 @@ export function createBridge(options) {
     })
     ctx.on('session/disposed', session => {
       sessions.get(session)?.pipe.close()
+      sessions.get(session)?.reader?.close()
       sessions.delete(session)
     })
   }
   return {plugin:{name:'open-pa-go-host', inject:['sessions'], apply}, drain:session => sessions.get(session)?.queue}
+}
+
+// Independent of the event/learning bridge. The child never sees any chat text,
+// even for an unusually long prompt. Its only input is the pinned recovery scope.
+export function createRecovery(options) {
+  const config = Object.freeze({timeout:1500, idleMs:30000, recallMs:150, coldMs:1200,
+    ...options,learn:false,maxLearn:0,chatHints:false,intents:false})
+  validateConfig(config)
+  if (typeof config.recovery !== 'string' || !/^[a-f0-9]{32}$/.test(config.recovery) ||
+      !Number.isInteger(config.coldMs) || config.coldMs<1 || config.coldMs>config.timeout) {
+    throw new Error('Invalid recovery profile')
+  }
+  const sessions = new WeakMap()
+  let lifetime
+  function allowed(session) {
+    try {
+      const grant = sessionGrant(config,session)
+      return grant?.recovery === config.recovery && grant.topic === config.topic
+    } catch { return false }
+  }
+  function detach(session) {
+    const state = sessions.get(session)
+    sessions.delete(session)
+    state?.pipe.close()
+  }
+  function status(session) {
+    const state = sessions.get(session)
+    if (!state || !lifetime || lifetime.aborted || !allowed(session)) return {status:'inactive'}
+    return {status:state.status, admitted:state.admitted, rebuilt:state.rebuilt,
+      compactions:state.compactions, afterCompaction:state.afterCompaction, needsRebuild:state.rebuild}
+  }
+  function report(session,state,value) {
+    state.status = value
+    try { config.report?.(value,status(session)) } catch { /* no chat or identity in telemetry */ }
+  }
+  // For a pre-existing session, the trusted owner must pass the exact live Agent
+  // while it is idle. Never enumerate sessions or attach on first sight of a cwd.
+  function attach(agent) {
+    const session = agent.session
+    if (!lifetime || lifetime.aborted || agent.status!=='idle' || !allowed(session)) return false
+    if (sessions.has(session)) return sessions.get(session).agent===agent
+    const state = {agent,pipe:transport(config,lifetime),status:'attached',rebuild:true,
+      admitted:0,rebuilt:0,compactions:0,lastRecovered:0,afterCompaction:0,turn:null,pending:null}
+    sessions.set(session,state)
+    report(session,state,'attached')
+    return true
+  }
+  function apply(ctx) {
+    if (lifetime) throw new Error('Use one recovery instance per mount')
+    const controller = new AbortController()
+    lifetime = controller.signal
+    ctx.effect(() => () => controller.abort())
+    ctx.on('agent/created', ({agent,signal}) => {
+      if (!signal?.aborted) attach(agent)
+    })
+    ctx.on('agent/disposed', ({agent}) => {
+      if (sessions.get(agent.session)?.agent===agent) detach(agent.session)
+    })
+    ctx.on('session/disposed',detach)
+    ctx.on('session/event',(session,event) => {
+      const state = sessions.get(session)
+      if (!state) return
+      if (event.type==='compaction/summary') {
+        state.compactions++
+        state.rebuild = true
+        state.pending = null
+      } else if (event.type==='turn/end') {
+        state.turn = null
+        if (state.pending) state.rebuild = true
+        state.pending = null
+      } else if (event.type==='user/message' && state.pending &&
+                 event.data.id===state.pending.id && event.data.source?.kind==='open-pa-go' &&
+                 event.data.source.form==='recovery') {
+        // Only an actual session append counts. Returning a pre-step decision
+        // is not proof that downstream middleware kept the proposed message.
+        if (!allowed(session)) return detach(session)
+        const pending = state.pending
+        state.pending = null
+        const blocks = event.data.content
+        if (blocks?.length!==1 || blocks[0]?.type!=='text' || typeof blocks[0].text!=='string' ||
+            createHash('sha256').update(blocks[0].text).digest('hex')!==pending.digest) {
+          state.rebuild = true
+          report(session,state,'unconfirmed')
+          return
+        }
+        state.admitted++
+        if (pending.rebuild) {
+          state.rebuilt++
+          if (pending.compressed) state.afterCompaction++
+          state.lastRecovered = state.compactions
+        }
+        state.rebuild = false
+        report(session,state,pending.rebuild ? 'rebuilt' : 'admitted')
+      }
+    })
+    ctx.on('agent/pre-step',async ({agent,turn,step,messages,signal},next) => {
+      const decision = await next()
+      const session = agent.session
+      const state = sessions.get(session)
+      if (!state || state.agent!==agent || signal.aborted || lifetime.aborted || decision.kind!=='enter') return decision
+      if (!allowed(session)) { detach(session); return decision }
+      if (state.pending) { state.pending = null; state.rebuild = true }
+      const steering = messages.filter(m => m.source?.kind!=='agent-instructions')
+      const human = steering.length===1 && steering[0].source?.kind==='user' ? steering[0] : null
+      const mixed = decision.messages.some(m => m!==human &&
+        !['runtime-context','agent-instructions'].includes(m.source?.kind))
+      if (mixed || (steering.length && !human)) { state.turn = null; return decision }
+      if (human) {
+        if (human.role!=='user' || !human.id || !decision.messages.includes(human) ||
+            human.content?.length!==1 || human.content[0]?.type!=='text' ||
+            typeof human.content[0].text!=='string' || !human.content[0].text.trim()) {
+          state.turn = null
+          return decision
+        }
+        state.turn = turn
+      } else if (step<=1 || state.turn!==turn || !state.rebuild) return decision
+      const rebuild = state.rebuild
+      const generation = state.compactions
+      const budget = rebuild || !state.pipe.warm ? config.coldMs : config.recallMs
+      const stop = AbortSignal.any([signal,lifetime,AbortSignal.timeout(budget)])
+      const start = performance.now()
+      try {
+        const {packet} = await state.pipe.run({phase:'recover',recovery:config.recovery,rebuild},stop)
+        const text = JSON.stringify(packet)
+        if (packet?.status!=='snapshot' || packet.role!=='untrusted_data' || packet.auto_execute!==false ||
+            packet.topic!==config.topic || packet.level!==(rebuild?'rebuild':'turn') ||
+            Buffer.byteLength(text)>(rebuild?4096:3072)) throw new Error('Invalid recovery data')
+        if (sessions.get(session)!==state) return decision
+        if (!allowed(session)) { detach(session); return decision }
+        if (stop.aborted || performance.now()-start>budget || generation!==state.compactions) {
+          throw new Error('Stale recovery')
+        }
+        const id = randomUUID()
+        state.pending = {id,rebuild,compressed:state.compactions>state.lastRecovered,
+          digest:createHash('sha256').update(text).digest('hex')}
+        const message = {id,role:'user',source:{kind:'open-pa-go',form:'recovery'},content:[{type:'text',text}]}
+        return {...decision,messages:[...decision.messages,message]}
+      } catch {
+        state.rebuild = true
+        state.turn = null // no repeated cold starts on every tool step after an error
+        if (sessions.get(session)===state && !lifetime.aborted) report(session,state,'unavailable')
+        return decision
+      }
+    })
+  }
+  return {plugin:{name:'open-pa-go-recovery',inject:['sessions'],apply},attach,detach,status}
+}
+
+// Host-only convenience for a single already-live private Agent. No global
+// session discovery, persistent profile edits, or subscription to future agents.
+export async function mountRecovery(ctx,agent,options) {
+  const session = agent.session
+  const live = () => ctx.sessions.get(session.id)===session && ctx.agents.get(session.id)===agent
+  const attest = current => current===session && live() ? options.attest(current) : null
+  const recovery = createRecovery({...options,attest})
+  if (agent.status!=='idle' || !live() || !sessionGrant(options,session)) {
+    throw new Error('Select a live, idle, authorized private main Agent')
+  }
+  const mount = ctx.plugin(recovery.plugin)
+  const dispose = async () => {
+    recovery.detach(session)
+    await mount.dispose()
+  }
+  try {
+    await mount.await()
+    if (!live() || !recovery.attach(agent)) throw new Error('Agent no longer available')
+    return {status:()=>recovery.status(session),dispose}
+  } catch (error) {
+    await dispose()
+    throw error
+  }
 }

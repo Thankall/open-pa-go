@@ -7,6 +7,7 @@ from pathlib import Path
 import stat
 import subprocess
 import sys
+import tempfile
 import uuid
 
 
@@ -88,6 +89,36 @@ def load(path):
     require(isinstance(value, dict) and type(value.get('schema')) is int and value['schema'] == 1,
             '未知配置或资料库版本')
     return value
+
+
+def binding_stamp():
+    """Local continuity guard, including rebinding the same restored space."""
+    cfg = config_file()
+    stamp = regular(cfg)
+    data = [load(cfg),stamp.st_dev,stamp.st_ino,stamp.st_ctime_ns]
+    return hashlib.sha256(json.dumps(data,sort_keys=True).encode()).hexdigest()
+
+
+def save_local(feature, obj, expected):
+    """Replace only a known local feature file; caller holds the vault lock."""
+    require(feature in ('schedule','recovery'),'不支持的本机设置')
+    path = config_file().with_suffix('.'+feature+'.json')
+    payload = json.dumps(obj,ensure_ascii=False,allow_nan=False).encode()
+    limit = 1024*1024 if feature=='schedule' else 8191
+    require(len(payload)<=limit,'本机配置或检查历史过大，停止操作')
+    with tempfile.NamedTemporaryFile(dir=path.parent,prefix='.'+feature+'-',delete=False) as f:
+        tmp = Path(f.name)
+        try:
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+            f.close()
+            require(binding_stamp()==expected,'绑定已变更，请重新核对')
+            if os.path.lexists(path):
+                regular(path)
+            os.replace(tmp,path)
+        finally:
+            tmp.unlink(missing_ok=True)
 
 
 def write_new(path, value):
