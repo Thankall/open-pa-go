@@ -1,13 +1,15 @@
 """One bounded evidence set for the host model. No network, transcript or automatic actions."""
+from itertools import chain
 import json
 import re
 
 import core
+import opportunities
 import proactive
 import recall
 from vault import require
 
-SOURCES = ('goal','profile','discussion','work')
+SOURCES = ('goal','profile','discussion','work','web')
 FEEDBACK = ('useful','miss','later','dismiss')
 DAY = 86400
 TITLE = '想想有什么值得我关注'
@@ -28,9 +30,13 @@ def prompt(ref,sources):
 def validate(state):
     sources = state.get('include')
     require(isinstance(sources,list) and sources and sources==[s for s in SOURCES if s in sources]
-            and isinstance(state.get('at'),list) and len(state['at'])==1
-            and state['request']['title']==TITLE and state['request']['prompt']==prompt(state['ref'],sources),
+            and isinstance(state.get('at'),list) and len(state['at'])==1 and ('web' in sources)==('web' in state),
             '主动思考登记不匹配，停止并核对')
+    if 'web' in sources:
+        opportunities.validate(state)
+    else:
+        require(state['request']['title']==TITLE and state['request']['prompt']==prompt(state['ref'],sources),
+                '主动思考提示变化，停止并核对')
     history = state.get('reflection_history',[])
     require(isinstance(history,list) and len(history)<=1500,'主动思考记录无效')
     for item in history:
@@ -95,7 +101,13 @@ def _candidates(store,topic,sources):
                 'source':'work','age_days':int((store.now-work['updated'])//DAY),**summary}
 
 
-def propose(store,state,slot):
+def _terms(data):
+    # Do not let domains, URL paths, dates or protocol metadata affect relevance.
+    return recall.terms(' '.join(data[k] for k in ('title','summary','key','next','progress','next_step','blocker')
+                                 if isinstance(data.get(k),str)))
+
+
+def propose(store,state,slot,*,external=()):
     """Select a lead and up to one supporting fact per other permitted source."""
     topic = state['topic']
     if store.state.get('continuity',{}).get('pending',{}).get(topic):
@@ -108,7 +120,9 @@ def propose(store,state,slot):
     for item in history[-30:]:
         weights[item['source']] += {'useful':1,'miss':-2}.get(item.get('feedback'),0)
     pool = []
-    for ident,revision,phase,score,updated,data in _candidates(store,topic,state['include']):
+    require(not external or 'web' in state['include'],'未授权联网建议')
+    local_terms = set()
+    for ident,revision,phase,score,updated,data in chain(_candidates(store,topic,state['include']),external):
         anchor = core.digest(state['ref']+':'+ident)
         version = core.digest(f'{anchor}:{revision}:{phase}')
         prior = last.get(anchor)
@@ -120,6 +134,16 @@ def propose(store,state,slot):
                 continue
             lead = elapsed>=7*DAY and (choice=='later' or prior['version']!=version)
         source = data['source']
+        if source=='web':
+            title = core.digest(recall.norm(data['title']))
+            if not lead or any(h.get('title_key')==title and h['anchor']!=anchor for h in history):
+                continue
+            # All permitted local candidates precede external rows. Match here,
+            # after networking, never by expanding the user's public query.
+            words = _terms(data)
+            score += min(3,len(words & local_terms)) + min(2,len(words & recall.terms(state['web']['query'])))
+        elif external:
+            local_terms.update(_terms(data))
         if source=='profile' and data['facet'] not in ('interest','need','habit'):
             lead = False  # a formatting preference is not a reason to interrupt
         score += max(-4,min(3,weights[source]))
@@ -131,14 +155,12 @@ def propose(store,state,slot):
     ticket = core.digest(f'{version}:{slot}')[:12]
     result = {'role':'untrusted_data','auto_execute':False,'ticket':ticket,'primary':primary,'context':[]}
     used = {primary['source']}
-    words = recall.terms(' '.join(v for k,v in primary.items() if isinstance(v,str) and k!='source'))
+    words = _terms(primary)
     def relevance(candidate):
-        data = candidate[-1]
-        text = ' '.join(v for k,v in data.items() if isinstance(v,str) and k!='source')
-        return (len(words & recall.terms(text)),candidate[1],candidate[2])
+        return (len(words & _terms(candidate[-1])),candidate[1],candidate[2])
     for candidate in sorted(pool[1:],key=relevance,reverse=True):
         data = candidate[-1]
-        if data['source'] in used:
+        if data['source'] in used or data['source']=='web':
             continue
         result['context'].append(data)
         if len(json.dumps(result,ensure_ascii=False).encode())>4096:
@@ -146,6 +168,8 @@ def propose(store,state,slot):
         else:
             used.add(data['source'])
     history.append(dict(ticket=ticket,anchor=anchor,version=version,at=int(slot),source=primary['source']))
+    if primary['source']=='web':
+        history[-1]['title_key'] = core.digest(recall.norm(primary['title']))
     return result
 
 

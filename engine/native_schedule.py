@@ -17,6 +17,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import adapters
 import core
+import opportunities
 import proactive
 import reflection
 import vault
@@ -34,7 +35,7 @@ def arguments(parser):
     command('status','本地登记及接入步骤，不查询主机任务列表')
     p = command('probe','按 Agent 实际可用工具判断本次能否接入；不探测其他会话')
     p.add_argument('--host',required=True,choices=(*HOSTS,'codex-cli','unknown'))
-    p.add_argument('--cap',action='append',default=[],choices=('create','view','private-thread','local-exec'))
+    p.add_argument('--cap',action='append',default=[],choices=('create','view','private-thread','local-exec',*sorted(opportunities.CAPS)))
     p = command('plan','预览；本人确认后加 --confirm 只预留一次原生创建请求')
     p.add_argument('--host',required=True,choices=HOSTS)
     p.add_argument('--zone',required=True,help='明确核对的 IANA 时区')
@@ -44,7 +45,13 @@ def arguments(parser):
     timing.add_argument('--next',dest='next_only',action='store_true',help='只为本主题下次值得检查的时间规划一次')
     p.add_argument('--reflect',action='store_true',help='另行授权每日一次主动思考；必须明确选择资料类别')
     p.add_argument('--include',action='append',choices=reflection.SOURCES,help='主动思考可用的本主题摘要类别，可重复')
+    p.add_argument('--web-query',help='本人明确批准、可以交给搜索服务的固定公开关键词')
+    p.add_argument('--site',action='append',help='可核对原文的精确公开域名，可重复，最多三个')
     p.add_argument('--confirm',help='本次预览标识，不代替宿主原生授权')
+    for name,help in [('sources','从标准输入筛选本轮公开搜索结果网址'),('match','结束联网，按标准输入的原文核对结果匹配本地线索')]:
+        p = command(name,help)
+        p.add_argument('ref')
+        p.add_argument('run')
     p = command('feedback','仅本人明确反馈后调整本机建议策略')
     p.add_argument('ref')
     p.add_argument('ticket')
@@ -52,6 +59,7 @@ def arguments(parser):
     for name, help in [('verify','从标准输入核对创建结果及按 ID 回读的任务'),
                        ('check','仅供已获准的原生调度在规定时段检查数量'),
                        ('reflect','仅供另行授权的原生调度获取主动思考线索'),
+                       ('scout','仅供单独授权联网的原生任务领取当次固定查询'),
                        ('stop','停止本地响应；不会改变主机定时器'),
                        ('release','确认宿主已无活动任务后释放本地预留')]:
         p = command(name,help)
@@ -96,7 +104,8 @@ def onboarding():
     result = {'status':status,'guide':GUIDE,'host_checked':False,'retry_create':False}
     if status=='off':
         hints = adapters.discover()['hints']
-        return {**result,'hints':hints,'optional':True,'modes':['counts','reflect'],
+        return {**result,'hints':hints,'optional':True,'modes':['counts','reflect','scout'],
+                'scout':'可单独选择公开机会搜索，核实宿主隔离搜索与原文读取能力，逐项确认公开查询和域名。',
                 'reflect':'可另行授权每日一次主动思考，选择本主题目标、画像、讨论或进度摘要；无需已有待办。',
                 'next':'核对当前会话能否原生创建并按 ID 回读任务。能则询问是否启用、主题、时区和时间；不能则明确未接入。',
                 'command':'python3 -I -B pa.py init schedule probe --help',
@@ -106,7 +115,7 @@ def onboarding():
     result.update(host=state['host'],ref=state['ref'],same_binding=same,
                   next='先核对原生任务，不重新创建。停止本地检查不能关闭宿主定时器。')
     if same:
-        result['mode'] = 'reflect' if 'include' in state else 'counts'
+        result['mode'] = _mode(state)
         if 'include' in state:
             result['include'] = state['include']
         for key in ('id','zone','at','first','last_slot','verified_at','registered_next'):
@@ -115,6 +124,10 @@ def onboarding():
     else:
         result['status'] = 'binding_changed'
     return result
+
+
+def _mode(state):
+    return 'scout' if 'web' in state else 'reflect' if 'include' in state else 'counts'
 
 
 def _probe(host,cap):
@@ -126,6 +139,7 @@ def _probe(host,cap):
         return {'status':'unavailable','host':host,'missing':missing,'registered':False,
                 'next':'没有核实当前宿主原生调度能力。继续手动使用 inbox，不安装其他调度器。'}
     return {'status':'can_preview','host':host,'evidence':'agent_reported','registered':False,
+            'web_ready':opportunities.CAPS.issubset(cap),'web_missing':sorted(opportunities.CAPS-set(cap)),
             'next':'询问本人是否启用，核对主题、时区和每日时间或仅下次。用 plan 预览，不自动授权。',
             'guide':GUIDE}
 
@@ -163,10 +177,14 @@ def _store(binding,now):
     return core.Core(root,core.load_state(root,binding['space_id']),now)
 
 
-def _plan(binding, prior, now, scope, *, host, zone, topic, at, next_only, confirm,reflect=False,include=None):
+def _plan(binding, prior, now, scope, *, host, zone, topic, at, next_only, confirm,reflect=False,include=None,
+          web_query=None,site=None):
     require(prior['status']=='off','已有登记或未核对请求，先查 schedule status，不重复创建')
     require(bool(include)==reflect and (not reflect or (not next_only and at and len(at)==1)),
             '主动思考须同时指定 --reflect、至少一个 --include 和一个每日时间，不适用于 --next')
+    online = 'web' in (include or ())
+    require(online or (web_query is None and site is None),'联网须单独加入 --include web')
+    web = opportunities.scope(web_query,site) if online else None
     tz = _zone(zone)
     topic = core.text(topic,80)
     require(topic.isprintable(),'主题不能带控制字符')
@@ -199,6 +217,9 @@ def _plan(binding, prior, now, scope, *, host, zone, topic, at, next_only, confi
                  scope=scope,topic=topic,zone=zone,at=at,first=first,request=request)
     if reflect:
         state['include'] = sources
+        if online:
+            state['web'] = web
+            request.update(title=opportunities.TITLE,prompt=opportunities.prompt(nonce,sources,web))
         reflection.validate(state)
     token = nonce+'.'+core.digest(json.dumps(state,sort_keys=True))[:20]
     preview = {'host':host,'topic':topic,'zone':zone,'at':at,'first_local':datetime.fromtimestamp(first,tz).isoformat(),
@@ -206,6 +227,8 @@ def _plan(binding, prior, now, scope, *, host, zone, topic, at, next_only, confi
                 'effect':'在原私有对话唤醒模型并检查一个主题，可能计费。仅反馈数量，本机记录去重，不发系统通知。'}
     if reflect:
         preview.update(mode='reflect',include=state['include'],effect=reflection.EFFECT)
+    if online:
+        preview.update(mode='scout',public_search=web,queries=opportunities.queries(web),effect=opportunities.EFFECT)
     if confirm is None:
         return {**preview,'status':'preview','confirm':token,'create':False}
     require(confirm==token and first>now+120,'预览已变化或距首次运行不足两分钟，请重新预览')
@@ -275,6 +298,12 @@ def _check(binding,state,now):
     # deadlines advance or items are closed; never append one row per wake.
     pending.update(i['key'] for i in proactive.offers(store,state['topic'],muted=True) if i['key'] in seen)
     state.update(last_slot=slot,seen=sorted(pending))
+    if 'web' in state:
+        state.pop('research',None)
+        if (not store.state.get('continuity',{}).get('pending',{}).get(state['topic'])
+                and len(state.get('reflection_history',[]))<1500):
+            return {**opportunities.begin(state,slot,now),'counts':dict(counts)}
+        return {'status':'attention' if counts else 'quiet','counts':dict(counts),'retry':False}
     if 'include' in state:
         evidence = reflection.propose(store,state,slot)
         if evidence:
@@ -282,19 +311,24 @@ def _check(binding,state,now):
     return {'status':'attention' if counts else 'quiet','counts':dict(counts),'retry':False}
 
 
-def run(operation=None,ref=None,**args):
+def run(operation=None,ref=None,*,web_input=None,**args):
     if operation not in (None,'status','probe'):
         require(Path.cwd()==vault.WORKSPACE,'请在原程序根目录运行调度操作')
-    if operation=='verify':
+    if web_input is not None:
+        require(operation in ('sources','match') and len(json.dumps(web_input,ensure_ascii=False,allow_nan=False).encode())<=32768,
+                '公开来源类型或大小不符合限制')
+        receipt = web_input
+    elif operation in ('verify','sources','match'):
         # Never hold the vault lock while waiting for stdin or host IO.
         raw = sys.stdin.buffer.read(32769)
-        require(len(raw)<=32768,'回执过大')
+        require(len(raw)<=32768,'回执或公开来源过大')
         receipt = json.loads(raw,object_pairs_hook=vault.unique_fields)
-    if operation in ('check','reflect'):
+    modes = {'check':'counts','reflect':'reflect','scout':'scout','sources':'scout','match':'scout'}
+    if operation in modes:
         initial = _load()
         require(initial['status']=='registered'
                 and initial['ref']==ref and initial['scope']==_scope()
-                and ('include' in initial)==(operation=='reflect'),'不是原工作区、模式和登记，停止检查')
+                and _mode(initial)==modes[operation],'不是原工作区、模式和登记，停止检查')
     binding = core.bound()
     with core.locked(Path(binding['root'])):
         scope = _scope()
@@ -322,8 +356,18 @@ def run(operation=None,ref=None,**args):
             elif operation=='feedback':
                 require(state['status']=='registered' and 'include' in state,'当前未登记主动思考')
                 result = reflection.feedback(state,now=now,**args)
+            elif operation in ('sources','match'):
+                reflection.validate(state)
+                local = datetime.fromtimestamp(now,_zone(state['zone']))
+                require(_mode(state)=='scout' and 8<=local.hour<22,'未授权联网或不在可用时段')
+                if operation=='sources':
+                    result = opportunities.sources(state,args['run'],now,receipt)
+                else:
+                    rows = opportunities.accept(state,args['run'],now,local.date(),receipt)
+                    evidence = reflection.propose(_store(binding,now),state,state['last_slot'],external=rows)
+                    result = {'status':'reflect','retry':False,**evidence} if evidence else {'status':'quiet','retry':False}
             else:
-                require(operation in ('check','reflect') and ('include' in state)==(operation=='reflect'),
+                require(operation in modes and _mode(state)==modes[operation],
                         '调度模式不匹配')
                 result = _check(binding,state,now)
                 if result['status']=='skip':

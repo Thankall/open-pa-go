@@ -1,5 +1,7 @@
 """Synthetic authorized wakes only. No running profile, model API or system notification."""
 from dataclasses import replace
+from datetime import date
+import asyncio
 import json
 import os
 from pathlib import Path
@@ -14,6 +16,7 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 import test_commands
 import core
 import native_schedule
+import opportunities
 import planning
 import proactive
 import reflection
@@ -88,6 +91,71 @@ class ScheduleTests(unittest.TestCase):
         self.assertIn('schedule reflect',proposal['request']['prompt'])
         self.assertNotIn('合成私密',str(proposal))
         self.assertEqual(cli.invoke('schedule','status')['status'],'off')
+
+    def test_public_only_scope_and_offline_host_callbacks(self):
+        cli = self.cli
+        plan = ('init','schedule','plan','--host','dsh-go','--zone','UTC','--at','09:00',
+                '--reflect','--include','web','--include','goal','--web-query','paper grants')
+        cli.invoke(*plan,workspace=True,ok=False)
+        cli.invoke(*plan,'--site','127.0.0.1',workspace=True,ok=False)
+        args = (*plan,'--site','example.org')
+        preview = cli.invoke(*args,workspace=True)
+        self.assertEqual(preview['queries'],['site:example.org paper grants'])
+        self.assertNotIn('paper grants',preview['request']['prompt'])
+        cli.invoke(*plan,'--site','other.org','--confirm',preview['confirm'],workspace=True,ok=False)
+        cli.invoke(*args,'--confirm',preview['confirm'],workspace=True)
+        state = native_schedule._load()
+        at,ref = state['first'],state['ref']
+        state.update(status='registered',id='offline')
+        native_schedule._save(state,state['scope'])
+        with core.transaction(now=at-1) as db:
+            db.add('goal','private paper goal')
+        url = 'https://example.org/award'
+        calls = []
+        async def search(*,queries):
+            calls.append(queries)
+            return [url,url+'/',url+'?key=secret','https://other.org/item','https://example.org.evil.org/page',
+                    'http://example.org/redirect','https://example.org/a.zip','https://example.org/../private']
+        async def fetch(*,url):
+            calls.append(url)
+            return 'synthetic'
+        async def extract(*,url,page):
+            return dict(title='Public award',summary='paper grants',deadline=date.fromtimestamp(at+3*86400).isoformat())
+        async def invoke():
+            return await opportunities.discover(ref,authorized=lambda r:r==ref,web_search=search,
+                                                web_fetch=fetch,extract=extract)
+        with patch.object(Path,'cwd',return_value=cli.app),patch('time.time',return_value=at):
+            with self.assertRaises(ValueError):
+                native_schedule.run('reflect',ref)
+            result = asyncio.run(invoke())
+            self.assertEqual(result['primary']['url'],url)
+            self.assertEqual(result['context'][0]['summary'],'private paper goal')
+            self.assertEqual(asyncio.run(invoke())['status'],'skip')
+        self.assertEqual(calls,[preview['queries'],url])
+        saved = native_schedule._load()
+        self.assertNotIn('research',saved)
+        self.assertNotIn('Public award',str(saved))
+        self.assertNotIn('private paper goal',str(saved))
+
+    def test_public_sources_are_single_use_and_dated(self):
+        ref = 'a'*24
+        web = opportunities.scope('paper grants',['example.org'])
+        state = dict(status='registered',ref=ref,web=web,include=['web'],last_slot=100,at=['08:00'],
+                     request=dict(title=opportunities.TITLE,prompt=opportunities.prompt(ref,['web'],web)))
+        key = opportunities.begin(state,100,100)['run']
+        url = 'https://example.org/award'
+        opportunities.sources(state,key,101,[url])
+        with self.assertRaises(ValueError):
+            opportunities.sources(state,key,101,[url])
+        today = date(2030,2,6)
+        item = dict(url=url,title='Public',summary='Synthetic',deadline='2030-02-05')
+        with self.assertRaises(ValueError):
+            opportunities.accept(state,key,102,today,[{**item,'url':url+'-other'}])
+        with self.assertRaises(ValueError):
+            opportunities.accept(state,key,701,today,[item])
+        self.assertEqual(opportunities.accept(state,key,103,today,[item]),[])
+        with self.assertRaises(ValueError):
+            opportunities.accept(state,key,104,today,[])
 
     def test_recheck_before_dispatch(self):
         at = self.plan.at_ms / 1000
